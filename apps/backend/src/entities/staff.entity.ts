@@ -24,9 +24,10 @@ export class Staff {
 
   /**
    * Owner's own entry = owner's userId; NULL for other team members.
-   * Unique (multiple NULLs allowed). Not a FK — spec §1.1.
+   * Unique only among non-deleted rows (partial unique index `uq_staff_userId_active`,
+   * migration-enforced) so an owner entry can be removed and created again. Not a FK — spec §1.1.
    */
-  @Column({ type: 'uuid', nullable: true, unique: true })
+  @Column({ type: 'uuid', nullable: true })
   userId: string | null;
 
   /** At most one `isOwner = true` per provider (partial unique index, migration-enforced). */

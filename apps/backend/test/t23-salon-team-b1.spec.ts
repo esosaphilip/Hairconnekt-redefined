@@ -9,6 +9,7 @@ import {
 import { createTestProvider, createTestClient, futureDate } from './test-factories';
 import { Booking, BookingStatus } from '../src/entities/booking.entity';
 import { Staff } from '../src/entities/staff.entity';
+import { TimeBlock } from '../src/entities/time-block.entity';
 import {
   getSalonTeamMode,
   getSalonTeamModeProviderIds,
@@ -254,6 +255,38 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
       .expect(400);
   }));
 
+  // Review HAI-8 #6: a weekday may not appear twice in the schedule.
+  it('rejects a schedule with a duplicate weekday on create and update', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const duplicate = [
+      { dayOfWeek: 1, isOpen: true, openTime: '09:00', closeTime: '18:00' },
+      { dayOfWeek: 1, isOpen: false },
+    ];
+
+    await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna', serviceIds: [services[0].id], schedule: duplicate })
+      .expect(400);
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Anna',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1]),
+      })
+      .expect(201);
+
+    await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/providers/me/staff/${created.body.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ schedule: duplicate })
+      .expect(400);
+  }));
+
   it('requires consent for an e-mail and rejects services of another provider', runTest(async () => {
     setMode('on');
     const { token, services } = await createTestProvider(ctx.dataSource);
@@ -342,6 +375,37 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
       .expect(409);
   }));
 
+  // Review HAI-8 #1: the owner entry may be removed and created again.
+  it('owner entry can be re-added after a soft delete', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const payload = {
+      displayName: 'Inhaberin',
+      serviceIds: [services[0].id],
+      schedule: staffSchedule([1, 2, 3]),
+      isOwner: true,
+    };
+
+    const first = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send(payload)
+      .expect(201);
+
+    await request(ctx.app.getHttpServer())
+      .delete(`/api/v1/providers/me/staff/${first.body.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+
+    const again = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send(payload)
+      .expect(201);
+    expect(again.body.isOwner).toBe(true);
+    expect(again.body.id).not.toBe(first.body.id);
+  }));
+
   // ── Update ────────────────────────────────────────────────────────────────
   it('updates isBookable (returns upcomingBookingCount) and e-mail consent rules', runTest(async () => {
     setMode('on');
@@ -387,6 +451,78 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
       .set('Authorization', `Bearer ${token}`)
       .expect(200);
     expect(afterOptOut.body[0].emailStatus).toBe('off');
+  }));
+
+  // Review HAI-8 #4: editing an unchanged e-mail must not demand consent again, and
+  // an explicit consent re-confirms the e-mail (clearing a previous opt-out).
+  it('an unchanged e-mail edits other fields without consent and re-consent clears the opt-out', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Anna',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1]),
+        email: 'anna@example.test',
+        emailConsent: true,
+      })
+      .expect(201);
+    const staffId = created.body.id;
+    expect(created.body.emailStatus).toBe('active');
+
+    // Same e-mail, no emailConsent flag → no error, e-mail stays active.
+    const patchName = await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/providers/me/staff/${staffId}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna B.', email: 'anna@example.test' })
+      .expect(200);
+    expect(patchName.body.displayName).toBe('Anna B.');
+    expect(patchName.body.emailStatus).toBe('active');
+
+    // Opt-out (e.g. via unsubscribe) → off.
+    await ctx.dataSource.getRepository(Staff).update(staffId, { emailOptOutAt: new Date() });
+    const afterOptOut = await request(ctx.app.getHttpServer())
+      .get('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(afterOptOut.body[0].emailStatus).toBe('off');
+
+    // Re-consent with the same e-mail → active again and opt-out cleared.
+    const reConsent = await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/providers/me/staff/${staffId}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ email: 'anna@example.test', emailConsent: true })
+      .expect(200);
+    expect(reConsent.body.emailStatus).toBe('active');
+
+    const reloaded = await ctx.dataSource.getRepository(Staff).findOneByOrFail({ id: staffId });
+    expect(reloaded.emailOptOutAt).toBeNull();
+    expect(reloaded.emailConsentAt).not.toBeNull();
+  }));
+
+  // Review HAI-8 #5: the owner entry may never carry an e-mail, also on update.
+  it('the owner entry rejects an e-mail on update', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const ownerRes = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Inhaberin',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1]),
+        isOwner: true,
+      })
+      .expect(201);
+
+    const res = await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/providers/me/staff/${ownerRes.body.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ email: 'owner@example.test', emailConsent: true })
+      .expect(400);
+    expect(res.body.message).toBe('Der Inhaber-Eintrag darf keine E-Mail-Adresse haben.');
   }));
 
   // ── Delete + future bookings ──────────────────────────────────────────────
@@ -498,6 +634,45 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
       .expect(204);
   }));
 
+  // Review HAI-8 #2: deleting a staff row must also remove its absences — never
+  // leave a block behind that would read as a whole-salon block (staffId NULL).
+  it('a hard-deleted staff row also removes its absence rows', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Anna',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1]),
+      })
+      .expect(201);
+    const staffId = created.body.id;
+
+    const date = futureDate(7);
+    const absence = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/providers/me/staff/${staffId}/absences`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ startDate: date, endDate: date, reason: 'Urlaub' })
+      .expect(201);
+    const blockId = absence.body.id;
+
+    // Hard-delete the staff row directly (bypasses the soft-delete endpoint) so the
+    // FK ON DELETE CASCADE has to remove the child row.
+    await ctx.dataSource.getRepository(Staff).delete({ id: staffId });
+
+    const rows = await ctx.dataSource.getRepository(TimeBlock).find({ where: { id: blockId } });
+    expect(rows).toHaveLength(0);
+
+    // No orphaned block that would read as a whole-salon block.
+    const orphan = await ctx.dataSource.query(
+      `SELECT 1 FROM "time_blocks" WHERE "id" = $1 AND "staffId" IS NULL`,
+      [blockId],
+    );
+    expect(orphan).toHaveLength(0);
+  }));
+
   it('rejects an invalid absence reason', runTest(async () => {
     setMode('on');
     const { token, services } = await createTestProvider(ctx.dataSource);
@@ -552,25 +727,27 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
   }));
 
   // ── Salon hours clipping (team mode) ──────────────────────────────────────
-  it('clips staff days to the new salon hours in team mode', runTest(async () => {
+  it('clips against saved salon hours — a weekday missing from the request keeps its hours', runTest(async () => {
     setMode('on');
     const { token, services } = await createTestProvider(ctx.dataSource);
 
+    // Staff works Monday (1) + Tuesday (2), 09:00–18:00.
     const created = await request(ctx.app.getHttpServer())
       .post('/api/v1/providers/me/staff')
       .set('Authorization', `Bearer ${token}`)
       .send({
         displayName: 'Anna',
         serviceIds: [services[0].id],
-        schedule: staffSchedule([1, 2, 3, 4, 5], '09:00', '18:00'),
+        schedule: staffSchedule([1, 2], '09:00', '18:00'),
       })
       .expect(201);
 
-    // New salon hours: Monday (1) closed, rest 10:00–16:00 (inside staff 09–18).
+    // Body changes ONLY Monday (10:00–14:00). Tuesday is not in the request → keeps its
+    // saved salon hours (factory: 08:00–20:00), so the staff Tuesday must stay unchanged.
     const res = await request(ctx.app.getHttpServer())
       .put('/api/v1/providers/me/availability')
       .set('Authorization', `Bearer ${token}`)
-      .send({ schedule: salonSchedule([0, 2, 3, 4, 5, 6], '10:00', '16:00') })
+      .send({ schedule: [{ dayOfWeek: 1, isOpen: true, openTime: '10:00', closeTime: '14:00' }] })
       .expect(200);
 
     expect(res.body.clippedStaff).toEqual([{ id: created.body.id, displayName: 'Anna' }]);
@@ -587,10 +764,45 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
     }>;
     const monday = schedule.find((d) => d.dayOfWeek === 1)!;
     const tuesday = schedule.find((d) => d.dayOfWeek === 2)!;
+    expect(monday).toMatchObject({ isOpen: true, openTime: '10:00', closeTime: '14:00' });
+    expect(tuesday).toMatchObject({ isOpen: true, openTime: '09:00', closeTime: '18:00' });
+  }));
+
+  it('a salon day explicitly closed closes the staff day', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Anna',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1, 2], '09:00', '18:00'),
+      })
+      .expect(201);
+
+    // Monday explicitly closed in the request body.
+    const res = await request(ctx.app.getHttpServer())
+      .put('/api/v1/providers/me/availability')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ schedule: [{ dayOfWeek: 1, isOpen: false }] })
+      .expect(200);
+
+    expect(res.body.clippedStaff).toEqual([{ id: created.body.id, displayName: 'Anna' }]);
+
+    const listRes = await request(ctx.app.getHttpServer())
+      .get('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const monday = (listRes.body[0].schedule as Array<{ dayOfWeek: number; isOpen: boolean }>).find(
+      (d) => d.dayOfWeek === 1,
+    )!;
+    const tuesday = (
+      listRes.body[0].schedule as Array<{ dayOfWeek: number; isOpen: boolean; openTime: string | null }>
+    ).find((d) => d.dayOfWeek === 2)!;
     expect(monday.isOpen).toBe(false);
-    expect(tuesday.isOpen).toBe(true);
-    expect(tuesday.openTime).toBe('10:00');
-    expect(tuesday.closeTime).toBe('16:00');
+    expect(tuesday).toMatchObject({ isOpen: true, openTime: '09:00' });
   }));
 
   // ── Classic mode golden rule: unchanged response keys ─────────────────────
@@ -635,21 +847,35 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
 
   // ── Migration up / down / up ──────────────────────────────────────────────
   it('migration up → down → up works on the test DB', runTest(async () => {
-    const tableExists = async (name: string): Promise<boolean> => {
-      const rows = await ctx.dataSource.query(`SELECT to_regclass($1) AS t`, [`public.${name}`]);
+    const relationExists = async (name: string): Promise<boolean> => {
+      const rows = await ctx.dataSource.query(`SELECT to_regclass($1) AS t`, [`public."${name}"`]);
       return rows[0].t !== null;
     };
+    const fkDeleteRule = async (constraint: string): Promise<string | null> => {
+      const rows = await ctx.dataSource.query(
+        `SELECT delete_rule FROM information_schema.referential_constraints WHERE constraint_name = $1`,
+        [constraint],
+      );
+      return rows[0]?.delete_rule ?? null;
+    };
 
-    expect(await tableExists('staff')).toBe(true);
+    expect(await relationExists('staff')).toBe(true);
+    // Review HAI-8 #1: partial unique index on the active userId.
+    expect(await relationExists('uq_staff_userId_active')).toBe(true);
+    // Review HAI-8 #2: a deleted staff row takes its blocks with it.
+    expect(await fkDeleteRule('FK_time_blocks_staffId')).toBe('CASCADE');
 
     await ctx.dataSource.undoLastMigration({ transaction: 'each' });
-    expect(await tableExists('staff')).toBe(false);
-    expect(await tableExists('staff_schedules')).toBe(false);
-    expect(await tableExists('staff_services')).toBe(false);
+    expect(await relationExists('staff')).toBe(false);
+    expect(await relationExists('staff_schedules')).toBe(false);
+    expect(await relationExists('staff_services')).toBe(false);
+    expect(await relationExists('uq_staff_userId_active')).toBe(false);
 
     await ctx.dataSource.runMigrations({ transaction: 'each' });
-    expect(await tableExists('staff')).toBe(true);
-    expect(await tableExists('staff_schedules')).toBe(true);
-    expect(await tableExists('staff_services')).toBe(true);
+    expect(await relationExists('staff')).toBe(true);
+    expect(await relationExists('staff_schedules')).toBe(true);
+    expect(await relationExists('staff_services')).toBe(true);
+    expect(await relationExists('uq_staff_userId_active')).toBe(true);
+    expect(await fkDeleteRule('FK_time_blocks_staffId')).toBe('CASCADE');
   }));
 });

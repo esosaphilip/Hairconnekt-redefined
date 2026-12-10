@@ -40,7 +40,7 @@ export class TimeBlock {
   @Index()
   staffId: string | null;
 
-  @ManyToOne(() => Staff, { nullable: true, onDelete: 'SET NULL' })
+  @ManyToOne(() => Staff, { nullable: true, onDelete: 'CASCADE' })
   @JoinColumn({ name: 'staffId' })
   staff: Staff | null;
 

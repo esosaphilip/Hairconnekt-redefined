@@ -1,6 +1,7 @@
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMinSize,
+  ArrayUnique,
   IsArray,
   IsBoolean,
   IsDateString,
@@ -82,6 +83,9 @@ export class CreateStaffDto {
   serviceIds: string[];
 
   @IsArray()
+  @ArrayUnique((day: StaffScheduleDayDto) => day.dayOfWeek, {
+    message: 'Jeder Wochentag darf nur einmal vorkommen.',
+  })
   @ValidateNested({ each: true })
   @Type(() => StaffScheduleDayDto)
   schedule: StaffScheduleDayDto[];
@@ -122,6 +126,9 @@ export class UpdateStaffDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayUnique((day: StaffScheduleDayDto) => day.dayOfWeek, {
+    message: 'Jeder Wochentag darf nur einmal vorkommen.',
+  })
   @ValidateNested({ each: true })
   @Type(() => StaffScheduleDayDto)
   schedule?: StaffScheduleDayDto[];

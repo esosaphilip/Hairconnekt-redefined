@@ -29,7 +29,6 @@ export class CreateSalonStaffTables20261210000000 implements MigrationInterface 
         "updatedAt" timestamptz NOT NULL DEFAULT now(),
         "deletedAt" timestamptz NULL,
         CONSTRAINT "PK_staff_id" PRIMARY KEY ("id"),
-        CONSTRAINT "UQ_staff_userId" UNIQUE ("userId"),
         CONSTRAINT "UQ_staff_emailUnsubscribeTokenHash" UNIQUE ("emailUnsubscribeTokenHash"),
         CONSTRAINT "FK_staff_providerId" FOREIGN KEY ("providerId") REFERENCES "providers"("id")
       )
@@ -44,6 +43,14 @@ export class CreateSalonStaffTables20261210000000 implements MigrationInterface 
       CREATE UNIQUE INDEX IF NOT EXISTS "uq_staff_owner_per_provider"
       ON "staff" ("providerId")
       WHERE "isOwner" = true AND "deletedAt" IS NULL
+    `);
+
+    // A staff `userId` is unique only among non-deleted rows, so an owner entry can
+    // be soft-deleted and created again (review HAI-8 #1).
+    await queryRunner.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS "uq_staff_userId_active"
+      ON "staff" ("userId")
+      WHERE "userId" IS NOT NULL AND "deletedAt" IS NULL
     `);
 
     // ── staff_services (§1.2) — composite PK join table ─────────────────────
@@ -82,7 +89,7 @@ export class CreateSalonStaffTables20261210000000 implements MigrationInterface 
     await queryRunner.query(`
       ALTER TABLE "time_blocks"
       ADD CONSTRAINT "FK_time_blocks_staffId"
-      FOREIGN KEY ("staffId") REFERENCES "staff"("id") ON DELETE SET NULL
+      FOREIGN KEY ("staffId") REFERENCES "staff"("id") ON DELETE CASCADE
     `);
     await queryRunner.query(`
       CREATE INDEX IF NOT EXISTS "IDX_time_blocks_staffId" ON "time_blocks" ("staffId")
@@ -122,6 +129,7 @@ export class CreateSalonStaffTables20261210000000 implements MigrationInterface 
     // staff child tables before parent
     await queryRunner.query(`DROP TABLE IF EXISTS "staff_schedules"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "staff_services"`);
+    await queryRunner.query(`DROP INDEX IF EXISTS "uq_staff_userId_active"`);
     await queryRunner.query(`DROP INDEX IF EXISTS "uq_staff_owner_per_provider"`);
     await queryRunner.query(`DROP INDEX IF EXISTS "IDX_staff_providerId"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "staff"`);

@@ -385,7 +385,27 @@ export class StaffService {
     }
     if (dto.email !== undefined) {
       const email = this.normalizeEmail(dto.email);
-      if (email) {
+      const stored = staff.email ?? null;
+
+      // The owner entry never carries an e-mail (spec §2 rule 6, review HAI-8 #5).
+      if (email && staff.isOwner) {
+        throw new BadRequestException('Der Inhaber-Eintrag darf keine E-Mail-Adresse haben.');
+      }
+
+      if (!email) {
+        // Cleared e-mail → clears consent and opt-out.
+        staff.email = null;
+        staff.emailConsentAt = null;
+        staff.emailOptOutAt = null;
+      } else if (email === stored) {
+        // Unchanged e-mail: editing other fields must not fail. Only an explicit
+        // consent re-confirms (and clears a previous opt-out).
+        if (dto.emailConsent === true) {
+          staff.emailConsentAt = new Date();
+          staff.emailOptOutAt = null;
+        }
+      } else {
+        // New e-mail → requires consent.
         if (dto.emailConsent !== true) {
           throw new BadRequestException(
             'Für die Angabe einer E-Mail-Adresse ist die Einwilligung erforderlich.',
@@ -393,10 +413,6 @@ export class StaffService {
         }
         staff.email = email;
         staff.emailConsentAt = new Date();
-        staff.emailOptOutAt = null;
-      } else {
-        staff.email = null;
-        staff.emailConsentAt = null;
         staff.emailOptOutAt = null;
       }
     }
@@ -532,23 +548,17 @@ export class StaffService {
   /**
    * Spec §3.1 / §3.7: in team mode, when the salon hours change, clip every staff
    * member's working days to the new salon hours (a now-closed salon day closes the
-   * staff day). Returns the staff whose schedule changed. Bookings are untouched.
+   * staff day). The salon hours are read from the DB (the saved schedule), so a
+   * weekday missing from the request keeps its saved salon hours. Returns the staff
+   * whose schedule changed. Bookings are untouched.
    */
   async clipStaffSchedulesToSalonHours(
     provider: Provider,
-    salonDays: Array<{ dayOfWeek: number; isOpen: boolean; openTime?: string; closeTime?: string }>,
   ): Promise<Array<{ id: string; displayName: string }>> {
     const staffList = await this.staffRepo.find({ where: { providerId: provider.id } });
     if (staffList.length === 0) return [];
 
-    const salonByDay = new Map<number, DayHours>();
-    for (const day of salonDays) {
-      salonByDay.set(day.dayOfWeek, {
-        isOpen: day.isOpen,
-        openTime: day.isOpen ? (day.openTime ?? null) : null,
-        closeTime: day.isOpen ? (day.closeTime ?? null) : null,
-      });
-    }
+    const salonByDay = await this.salonHoursByDay(provider.id);
 
     const staffIds = staffList.map((s) => s.id);
     const scheduleRows = await this.staffScheduleRepo.find({ where: { staffId: In(staffIds) } });

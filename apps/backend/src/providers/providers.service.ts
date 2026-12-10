@@ -475,18 +475,15 @@ export class ProvidersService {
     const result = await this.getAvailabilitySchedule(userId);
 
     // Spec 1.0.7 §3.1: only in team mode, clip each staff member's working days to the
-    // new salon hours (a now-closed salon day closes the staff day) and report who changed.
-    // Bookings are untouched. Classic mode: response and behaviour stay exactly as before.
+    // salon hours now saved in the DB (a now-closed salon day closes the staff day) and
+    // report who changed. Bookings are untouched. Classic mode: response unchanged.
     const supportsTeam = TEAM_PROVIDER_TYPES.includes(provider.providerType);
     if (
       isTeamFeatureEnabled(provider.id) &&
       supportsTeam &&
       (await this.staffService.hasNonDeletedStaff(provider.id))
     ) {
-      const clippedStaff = await this.staffService.clipStaffSchedulesToSalonHours(
-        provider,
-        body.schedule,
-      );
+      const clippedStaff = await this.staffService.clipStaffSchedulesToSalonHours(provider);
       return { ...result, clippedStaff };
     }
 
