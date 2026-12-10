@@ -6,6 +6,7 @@ import {
 import { User } from './user.entity';
 import { Provider } from './provider.entity';
 import { Service } from './service.entity';
+import { Staff } from './staff.entity';
 
 export enum BookingStatus {
   PENDING = 'PENDING',
@@ -63,6 +64,27 @@ export class Booking {
 
   @Column({ type: 'boolean', default: false })
   isMobile: boolean;
+
+  /**
+   * Assigned team member (spec 1.0.7 §1.5). NULL for all classic and old bookings.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  @Index()
+  staffId: string | null;
+
+  @ManyToOne(() => Staff, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'staffId' })
+  staff: Staff | null;
+
+  /**
+   * Set only when the client picked the person (spec 1.0.7 §1.5).
+   */
+  @Column({ type: 'uuid', nullable: true })
+  requestedStaffId: string | null;
+
+  @ManyToOne(() => Staff, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'requestedStaffId' })
+  requestedStaff: Staff | null;
 
   @Column({ type: 'varchar', nullable: true, length: 500 })
   clientNotes: string;

@@ -12,6 +12,7 @@ import {
   isAdminCsrfProtectedRequest,
   validateAdminCsrfRequest,
 } from './auth/admin-csrf';
+import { getSalonTeamMode, describeSalonTeamMode } from './common/utils/salon-team-mode.util';
 
 async function bootstrap() {
   const isProduction = (process.env.NODE_ENV ?? 'development') === 'production';
@@ -74,6 +75,14 @@ async function bootstrap() {
   if (isProduction && process.env.OTP_DEV_MODE === 'true') {
     throw new Error('OTP_DEV_MODE must be disabled in production');
   }
+
+  // Salon & Barbershop team feature switch (spec 1.0.7 §0.1). Optional, never required.
+  // Never log the provider ids themselves.
+  const salonTeamMode = getSalonTeamMode();
+  if (salonTeamMode.unknown) {
+    console.warn('[bootstrap] WARNING: unknown SALON_TEAM_MODE value; treating as "off".');
+  }
+  console.log(`[bootstrap] SALON_TEAM_MODE=${describeSalonTeamMode()}`);
 
   const app = await NestFactory.create(AppModule);
   app.getHttpAdapter().getInstance().set('trust proxy', 1);

@@ -16,6 +16,9 @@ import { Review } from '../entities/review.entity';
 import { RegisterProviderDto } from './dto/register-provider.dto';
 import { GeocodingService } from '../common/geocoding/geocoding.service';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
+import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
+import { TEAM_PROVIDER_TYPES } from './staff-constants';
+import { StaffService } from './staff.service';
 import { isPublicProviderStatus, toPublicProviderProfile } from './public-provider';
 
 @Injectable()
@@ -42,6 +45,7 @@ export class ProvidersService {
     @InjectRepository(Review)
     private reviewRepo: Repository<Review>,
     private geocodingService: GeocodingService,
+    private staffService: StaffService,
   ) {}
 
   async findByUserId(userId: string) {
@@ -467,7 +471,26 @@ export class ProvidersService {
       provider.bufferMinutes = body.bufferMinutes;
       await this.providerRepo.save(provider);
     }
-    return this.getAvailabilitySchedule(userId);
+
+    const result = await this.getAvailabilitySchedule(userId);
+
+    // Spec 1.0.7 §3.1: only in team mode, clip each staff member's working days to the
+    // new salon hours (a now-closed salon day closes the staff day) and report who changed.
+    // Bookings are untouched. Classic mode: response and behaviour stay exactly as before.
+    const supportsTeam = TEAM_PROVIDER_TYPES.includes(provider.providerType);
+    if (
+      isTeamFeatureEnabled(provider.id) &&
+      supportsTeam &&
+      (await this.staffService.hasNonDeletedStaff(provider.id))
+    ) {
+      const clippedStaff = await this.staffService.clipStaffSchedulesToSalonHours(
+        provider,
+        body.schedule,
+      );
+      return { ...result, clippedStaff };
+    }
+
+    return result;
   }
 
   async getAvailabilitySchedule(userId: string) {

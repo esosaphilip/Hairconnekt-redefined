@@ -9,8 +9,12 @@ import { TimeBlock } from '../entities/time-block.entity';
 import { Booking } from '../entities/booking.entity';
 import { AvailabilitySchedule } from '../entities/availability-schedule.entity';
 import { Review } from '../entities/review.entity';
+import { Staff } from '../entities/staff.entity';
+import { StaffSchedule } from '../entities/staff-schedule.entity';
 import { ProvidersController } from './providers.controller';
 import { ProvidersService } from './providers.service';
+import { StaffController } from './staff.controller';
+import { StaffService } from './staff.service';
 import { GeocodingModule } from '../common/geocoding/geocoding.module';
 
 @Module({
@@ -25,11 +29,13 @@ import { GeocodingModule } from '../common/geocoding/geocoding.module';
       Booking,
       AvailabilitySchedule,
       Review,
+      Staff,
+      StaffSchedule,
     ]),
     GeocodingModule,
   ],
-  controllers: [ProvidersController],
-  providers: [ProvidersService],
-  exports: [ProvidersService],
+  controllers: [ProvidersController, StaffController],
+  providers: [ProvidersService, StaffService],
+  exports: [ProvidersService, StaffService],
 })
 export class ProvidersModule {}
