@@ -7,7 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Raw, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Raw, Repository } from 'typeorm';
 import { Booking, BookingStatus, CancelledBy } from '../entities/booking.entity';
 import { BookingDailyCounter } from '../entities/booking-daily-counter.entity';
 import { Service } from '../entities/service.entity';
@@ -253,8 +253,11 @@ export class BookingsService {
       );
     }
 
+    // Only provider-wide blocks count here (`staffId IS NULL`). A team member's
+    // absence (spec 1.0.7 §1.4) is stored with `staffId` set and must not block the
+    // whole salon — the per-staff availability engine is a later package.
     const activeBlocks = await this.timeBlockRepo.find({
-      where: { providerId },
+      where: { providerId, staffId: IsNull() },
     });
 
     for (const block of activeBlocks) {
@@ -404,6 +407,7 @@ export class BookingsService {
       .andWhere('block.startDate <= :date', { date: scheduledDate })
       .andWhere('block.endDate >= :date', { date: scheduledDate })
       .andWhere('block.isAllDay = true')
+      .andWhere('block.staffId IS NULL')
       .getOne();
 
     if (allDayBlockExists) {

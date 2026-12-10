@@ -9,6 +9,8 @@ import { PortfolioImage } from '../src/entities/portfolio-image.entity';
 import { TimeBlock } from '../src/entities/time-block.entity';
 import { Service } from '../src/entities/service.entity';
 import { AvailabilitySchedule } from '../src/entities/availability-schedule.entity';
+import { Staff } from '../src/entities/staff.entity';
+import { StaffSchedule } from '../src/entities/staff-schedule.entity';
 import { Notification } from '../src/entities/notification.entity';
 import { Conversation } from '../src/entities/conversation.entity';
 import { Message } from '../src/entities/message.entity';
@@ -93,6 +95,8 @@ const main = async () => {
       TimeBlock,
       Service,
       AvailabilitySchedule,
+      Staff,
+      StaffSchedule,
       Notification,
       Conversation,
       Message,
@@ -300,6 +304,14 @@ const main = async () => {
         del('availability_schedules',
           existingProviderIds.length > 0
             ? (await queryRunner.manager.delete(AvailabilitySchedule, { providerId: In(existingProviderIds) })).affected ?? 0
+            : 0);
+        // Team rows (spec 1.0.7 §1) belong to the provider and must go before it:
+        // FK_staff_providerId has no ON DELETE clause. `delete()` is a hard DELETE, so
+        // soft-deleted staff rows are removed too; staff_schedules / staff_services follow
+        // via ON DELETE CASCADE.
+        del('staff',
+          existingProviderIds.length > 0
+            ? (await queryRunner.manager.delete(Staff, { providerId: In(existingProviderIds) })).affected ?? 0
             : 0);
 
         // 8. Providers (BEFORE users, because providers.userId FK → users.id)

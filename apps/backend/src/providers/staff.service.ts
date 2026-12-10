@@ -2,7 +2,7 @@ import {
   Injectable, ForbiddenException, NotFoundException, BadRequestException, ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, Between, MoreThanOrEqual } from 'typeorm';
+import { Repository, In, Between, MoreThanOrEqual, EntityManager } from 'typeorm';
 import { Provider } from '../entities/provider.entity';
 import { Service } from '../entities/service.entity';
 import { Staff } from '../entities/staff.entity';
@@ -13,7 +13,7 @@ import { AvailabilitySchedule } from '../entities/availability-schedule.entity';
 import { User } from '../entities/user.entity';
 import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
 import { getBerlinToday } from '../common/utils/berlin-time.util';
-import { TEAM_PROVIDER_TYPES } from './staff-constants';
+import { TEAM_PROVIDER_TYPES, staffHoursLockKey } from './staff-constants';
 import { CreateStaffDto, UpdateStaffDto, CreateStaffAbsenceDto, StaffScheduleDayDto } from './dto/staff.dto';
 
 interface DayHours {
@@ -28,6 +28,16 @@ export interface StaffBookingSummary {
   time: string;
   clientDisplayName: string | null;
   services: string[];
+}
+
+/** The repositories a staff/hours write runs with — the transaction's manager, or the injected ones. */
+interface StaffRepos {
+  staff: Repository<Staff>;
+  staffSchedule: Repository<StaffSchedule>;
+  service: Repository<Service>;
+  timeBlock: Repository<TimeBlock>;
+  booking: Repository<Booking>;
+  availability: Repository<AvailabilitySchedule>;
 }
 
 @Injectable()
@@ -57,8 +67,40 @@ export class StaffService {
     return provider;
   }
 
+  private reposFor(manager?: EntityManager): StaffRepos {
+    return {
+      staff: manager ? manager.getRepository(Staff) : this.staffRepo,
+      staffSchedule: manager ? manager.getRepository(StaffSchedule) : this.staffScheduleRepo,
+      service: manager ? manager.getRepository(Service) : this.serviceRepo,
+      timeBlock: manager ? manager.getRepository(TimeBlock) : this.timeBlockRepo,
+      booking: manager ? manager.getRepository(Booking) : this.bookingRepo,
+      availability: manager
+        ? manager.getRepository(AvailabilitySchedule)
+        : this.availabilityRepo,
+    };
+  }
+
+  /**
+   * Fix HAI-9 #9: every write that touches staff hours or the salon hours runs inside one
+   * transaction that first takes this provider's advisory lock. A staff save can therefore
+   * never be validated against salon hours that change in between, and a failed schedule
+   * save rolls the staff row back (fix #10).
+   */
+  private inStaffHoursTransaction<T>(
+    providerId: string,
+    work: (repos: StaffRepos) => Promise<T>,
+  ): Promise<T> {
+    return this.staffRepo.manager.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        staffHoursLockKey(providerId),
+      ]);
+      return work(this.reposFor(manager));
+    });
+  }
+
+  /** Fix HAI-9 #3: only salon/barber providers may use the team endpoints. */
   private assertFeatureEnabled(provider: Provider): void {
-    if (!isTeamFeatureEnabled(provider.id)) {
+    if (!isTeamFeatureEnabled(provider.id) || !TEAM_PROVIDER_TYPES.includes(provider.providerType)) {
       throw new ForbiddenException({
         message: 'Die Team-Funktion ist für diesen Betrieb nicht aktiviert.',
         errorCode: 'FEATURE_DISABLED',
@@ -66,8 +108,12 @@ export class StaffService {
     }
   }
 
-  private async findStaffOrFail(providerId: string, staffId: string): Promise<Staff> {
-    const staff = await this.staffRepo.findOne({ where: { id: staffId, providerId } });
+  private async findStaffOrFail(
+    providerId: string,
+    staffId: string,
+    repos: StaffRepos,
+  ): Promise<Staff> {
+    const staff = await repos.staff.findOne({ where: { id: staffId, providerId } });
     if (!staff) throw new NotFoundException('Teammitglied nicht gefunden.');
     return staff;
   }
@@ -115,8 +161,8 @@ export class StaffService {
     };
   }
 
-  private async salonHoursByDay(providerId: string): Promise<Map<number, DayHours>> {
-    const rows = await this.availabilityRepo.find({ where: { providerId } });
+  private async salonHoursByDay(providerId: string, repos: StaffRepos): Promise<Map<number, DayHours>> {
+    const rows = await repos.availability.find({ where: { providerId } });
     const map = new Map<number, DayHours>();
     for (const row of rows) {
       map.set(row.dayOfWeek, {
@@ -131,9 +177,10 @@ export class StaffService {
   private async validateServicesBelongToProvider(
     providerId: string,
     serviceIds: string[],
+    repos: StaffRepos,
   ): Promise<Service[]> {
     const uniqueIds = Array.from(new Set(serviceIds));
-    const found = await this.serviceRepo.find({ where: { id: In(uniqueIds), providerId } });
+    const found = await repos.service.find({ where: { id: In(uniqueIds), providerId } });
     if (found.length !== uniqueIds.length) {
       throw new BadRequestException(
         'Mindestens ein ausgewählter Service gehört nicht zu diesem Betrieb.',
@@ -178,18 +225,22 @@ export class StaffService {
     }
   }
 
-  private async saveStaffSchedule(staffId: string, days: StaffScheduleDayDto[]): Promise<void> {
+  private async saveStaffSchedule(
+    staffId: string,
+    days: StaffScheduleDayDto[],
+    repos: StaffRepos,
+  ): Promise<void> {
     for (const day of days) {
-      let row = await this.staffScheduleRepo.findOne({
+      let row = await repos.staffSchedule.findOne({
         where: { staffId, dayOfWeek: day.dayOfWeek },
       });
       if (!row) {
-        row = this.staffScheduleRepo.create({ staffId, dayOfWeek: day.dayOfWeek });
+        row = repos.staffSchedule.create({ staffId, dayOfWeek: day.dayOfWeek });
       }
       row.isOpen = day.isOpen;
       row.openTime = day.isOpen ? (day.openTime ?? null) : null;
       row.closeTime = day.isOpen ? (day.closeTime ?? null) : null;
-      await this.staffScheduleRepo.save(row);
+      await repos.staffSchedule.save(row);
     }
   }
 
@@ -214,8 +265,12 @@ export class StaffService {
     return result;
   }
 
-  private async countFutureStaffBookings(staffId: string, today: string): Promise<number> {
-    return this.bookingRepo.count({
+  private async countFutureStaffBookings(
+    staffId: string,
+    today: string,
+    repos: StaffRepos,
+  ): Promise<number> {
+    return repos.booking.count({
       where: {
         staffId,
         status: In([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
@@ -224,8 +279,12 @@ export class StaffService {
     });
   }
 
-  private findFutureStaffBookings(staffId: string, today: string): Promise<Booking[]> {
-    return this.bookingRepo.find({
+  private findFutureStaffBookings(
+    staffId: string,
+    today: string,
+    repos: StaffRepos,
+  ): Promise<Booking[]> {
+    return repos.booking.find({
       where: {
         staffId,
         status: In([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
@@ -240,8 +299,9 @@ export class StaffService {
     staffId: string,
     startDate: string,
     endDate: string,
+    repos: StaffRepos,
   ): Promise<Booking[]> {
-    return this.bookingRepo.find({
+    return repos.booking.find({
       where: {
         staffId,
         status: In([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
@@ -252,14 +312,17 @@ export class StaffService {
     });
   }
 
-  private async serializeStaff(staff: Staff): Promise<Record<string, unknown>> {
+  private async serializeStaff(
+    staff: Staff,
+    repos: StaffRepos,
+  ): Promise<Record<string, unknown>> {
     const today = getBerlinToday();
-    const scheduleRows = await this.staffScheduleRepo.find({ where: { staffId: staff.id } });
-    const absences = await this.timeBlockRepo.find({
+    const scheduleRows = await repos.staffSchedule.find({ where: { staffId: staff.id } });
+    const absences = await repos.timeBlock.find({
       where: { staffId: staff.id, endDate: MoreThanOrEqual(today) },
       order: { startDate: 'ASC' },
     });
-    const upcomingBookingCount = await this.countFutureStaffBookings(staff.id, today);
+    const upcomingBookingCount = await this.countFutureStaffBookings(staff.id, today, repos);
 
     return {
       id: staff.id,
@@ -282,13 +345,17 @@ export class StaffService {
     };
   }
 
-  private async getStaffItem(providerId: string, staffId: string): Promise<Record<string, unknown>> {
-    const staff = await this.staffRepo.findOne({
+  private async getStaffItem(
+    providerId: string,
+    staffId: string,
+    repos: StaffRepos,
+  ): Promise<Record<string, unknown>> {
+    const staff = await repos.staff.findOne({
       where: { id: staffId, providerId },
       relations: ['services'],
     });
     if (!staff) throw new NotFoundException('Teammitglied nicht gefunden.');
-    return this.serializeStaff(staff);
+    return this.serializeStaff(staff, repos);
   }
 
   // ── endpoints ─────────────────────────────────────────────────────────────
@@ -296,14 +363,15 @@ export class StaffService {
   async listStaff(userId: string): Promise<Array<Record<string, unknown>>> {
     const provider = await this.getProviderForUser(userId);
     this.assertFeatureEnabled(provider);
+    const repos = this.reposFor();
 
-    const staffList = await this.staffRepo.find({
+    const staffList = await repos.staff.find({
       where: { providerId: provider.id },
       relations: ['services'],
       order: { sortOrder: 'ASC', createdAt: 'ASC' },
     });
 
-    return Promise.all(staffList.map((staff) => this.serializeStaff(staff)));
+    return Promise.all(staffList.map((staff) => this.serializeStaff(staff, repos)));
   }
 
   async createStaff(userId: string, dto: CreateStaffDto): Promise<Record<string, unknown>> {
@@ -317,42 +385,51 @@ export class StaffService {
       );
     }
 
-    const services = await this.validateServicesBelongToProvider(provider.id, dto.serviceIds);
-    const salonByDay = await this.salonHoursByDay(provider.id);
-    this.validateScheduleAgainstSalonHours(salonByDay, dto.schedule);
+    // Fix HAI-9 #9/#10: validation and every write share one locked transaction, so the
+    // schedule is checked against salon hours that cannot change in between and a failed
+    // schedule save leaves no half-created staff member behind.
+    return this.inStaffHoursTransaction(provider.id, async (repos) => {
+      const services = await this.validateServicesBelongToProvider(
+        provider.id,
+        dto.serviceIds,
+        repos,
+      );
+      const salonByDay = await this.salonHoursByDay(provider.id, repos);
+      this.validateScheduleAgainstSalonHours(salonByDay, dto.schedule);
 
-    let staffUserId: string | null = null;
-    if (dto.isOwner === true) {
-      if (email) {
-        throw new BadRequestException('Der Inhaber-Eintrag darf keine E-Mail-Adresse haben.');
+      let staffUserId: string | null = null;
+      if (dto.isOwner === true) {
+        if (email) {
+          throw new BadRequestException('Der Inhaber-Eintrag darf keine E-Mail-Adresse haben.');
+        }
+        const existingOwner = await repos.staff.findOne({
+          where: { providerId: provider.id, isOwner: true },
+        });
+        if (existingOwner) {
+          throw new ConflictException('Es existiert bereits ein Inhaber-Eintrag.');
+        }
+        staffUserId = provider.userId;
       }
-      const existingOwner = await this.staffRepo.findOne({
-        where: { providerId: provider.id, isOwner: true },
+
+      const staff = repos.staff.create({
+        providerId: provider.id,
+        userId: staffUserId,
+        isOwner: dto.isOwner === true,
+        displayName: dto.displayName,
+        avatarUrl: dto.avatarUrl ?? null,
+        email,
+        emailConsentAt: email ? new Date() : null,
+        emailOptOutAt: null,
+        isBookable: true,
+        sortOrder: 0,
+        services,
       });
-      if (existingOwner) {
-        throw new ConflictException('Es existiert bereits ein Inhaber-Eintrag.');
-      }
-      staffUserId = provider.userId;
-    }
+      const saved = await repos.staff.save(staff);
 
-    const staff = this.staffRepo.create({
-      providerId: provider.id,
-      userId: staffUserId,
-      isOwner: dto.isOwner === true,
-      displayName: dto.displayName.trim(),
-      avatarUrl: dto.avatarUrl ?? null,
-      email,
-      emailConsentAt: email ? new Date() : null,
-      emailOptOutAt: null,
-      isBookable: true,
-      sortOrder: 0,
-      services,
+      await this.saveStaffSchedule(saved.id, dto.schedule, repos);
+
+      return this.getStaffItem(provider.id, saved.id, repos);
     });
-    const saved = await this.staffRepo.save(staff);
-
-    await this.saveStaffSchedule(saved.id, dto.schedule);
-
-    return this.getStaffItem(provider.id, saved.id);
   }
 
   async updateStaff(
@@ -362,80 +439,85 @@ export class StaffService {
   ): Promise<Record<string, unknown>> {
     const provider = await this.getProviderForUser(userId);
     this.assertFeatureEnabled(provider);
-    const staff = await this.findStaffOrFail(provider.id, staffId);
 
-    // Validate everything first, then persist.
-    let services: Service[] | undefined;
-    if (dto.serviceIds !== undefined) {
-      services = await this.validateServicesBelongToProvider(provider.id, dto.serviceIds);
-    }
-    if (dto.schedule !== undefined) {
-      const salonByDay = await this.salonHoursByDay(provider.id);
-      this.validateScheduleAgainstSalonHours(salonByDay, dto.schedule);
-    }
+    // Fix HAI-9 #9: validation and every write share one locked transaction.
+    return this.inStaffHoursTransaction(provider.id, async (repos) => {
+      const staff = await this.findStaffOrFail(provider.id, staffId, repos);
 
-    if (dto.displayName !== undefined) {
-      staff.displayName = dto.displayName.trim();
-    }
-    if (dto.avatarUrl !== undefined) {
-      staff.avatarUrl = dto.avatarUrl === '' ? null : dto.avatarUrl;
-    }
-    if (dto.isBookable !== undefined) {
-      staff.isBookable = dto.isBookable;
-    }
-    if (dto.email !== undefined) {
-      const email = this.normalizeEmail(dto.email);
-      const stored = staff.email ?? null;
-
-      // The owner entry never carries an e-mail (spec §2 rule 6, review HAI-8 #5).
-      if (email && staff.isOwner) {
-        throw new BadRequestException('Der Inhaber-Eintrag darf keine E-Mail-Adresse haben.');
+      // Validate everything first, then persist.
+      let services: Service[] | undefined;
+      if (dto.serviceIds !== undefined) {
+        services = await this.validateServicesBelongToProvider(provider.id, dto.serviceIds, repos);
+      }
+      if (dto.schedule !== undefined) {
+        const salonByDay = await this.salonHoursByDay(provider.id, repos);
+        this.validateScheduleAgainstSalonHours(salonByDay, dto.schedule);
       }
 
-      if (!email) {
-        // Cleared e-mail → clears consent and opt-out.
-        staff.email = null;
-        staff.emailConsentAt = null;
-        staff.emailOptOutAt = null;
-      } else if (email === stored) {
-        // Unchanged e-mail: editing other fields must not fail. Only an explicit
-        // consent re-confirms (and clears a previous opt-out).
-        if (dto.emailConsent === true) {
+      if (dto.displayName !== undefined) {
+        staff.displayName = dto.displayName;
+      }
+      if (dto.avatarUrl !== undefined) {
+        staff.avatarUrl = dto.avatarUrl === '' ? null : dto.avatarUrl;
+      }
+      if (dto.isBookable !== undefined) {
+        staff.isBookable = dto.isBookable;
+      }
+      if (dto.email !== undefined) {
+        const email = this.normalizeEmail(dto.email);
+        const stored = staff.email ?? null;
+
+        // The owner entry never carries an e-mail (spec §2 rule 6, review HAI-8 #5).
+        if (email && staff.isOwner) {
+          throw new BadRequestException('Der Inhaber-Eintrag darf keine E-Mail-Adresse haben.');
+        }
+
+        if (!email) {
+          // Cleared e-mail → clears consent and opt-out. "email": "" arrives as null (fix #7).
+          staff.email = null;
+          staff.emailConsentAt = null;
+          staff.emailOptOutAt = null;
+        } else if (email === stored) {
+          // Unchanged e-mail: editing other fields must not fail. Only an explicit
+          // consent re-confirms (and clears a previous opt-out).
+          if (dto.emailConsent === true) {
+            staff.emailConsentAt = new Date();
+            staff.emailOptOutAt = null;
+          }
+        } else {
+          // New e-mail → requires consent.
+          if (dto.emailConsent !== true) {
+            throw new BadRequestException(
+              'Für die Angabe einer E-Mail-Adresse ist die Einwilligung erforderlich.',
+            );
+          }
+          staff.email = email;
           staff.emailConsentAt = new Date();
           staff.emailOptOutAt = null;
         }
-      } else {
-        // New e-mail → requires consent.
-        if (dto.emailConsent !== true) {
-          throw new BadRequestException(
-            'Für die Angabe einer E-Mail-Adresse ist die Einwilligung erforderlich.',
-          );
-        }
-        staff.email = email;
-        staff.emailConsentAt = new Date();
-        staff.emailOptOutAt = null;
       }
-    }
-    if (services !== undefined) {
-      staff.services = services;
-    }
+      if (services !== undefined) {
+        staff.services = services;
+      }
 
-    await this.staffRepo.save(staff);
+      await repos.staff.save(staff);
 
-    if (dto.schedule !== undefined) {
-      await this.saveStaffSchedule(staff.id, dto.schedule);
-    }
+      if (dto.schedule !== undefined) {
+        await this.saveStaffSchedule(staff.id, dto.schedule, repos);
+      }
 
-    return this.getStaffItem(provider.id, staff.id);
+      return this.getStaffItem(provider.id, staff.id, repos);
+    });
   }
 
   async deleteStaff(userId: string, staffId: string): Promise<{ deleted: true }> {
     const provider = await this.getProviderForUser(userId);
     this.assertFeatureEnabled(provider);
-    const staff = await this.findStaffOrFail(provider.id, staffId);
+    const repos = this.reposFor();
+    const staff = await this.findStaffOrFail(provider.id, staffId, repos);
 
     const today = getBerlinToday();
-    const futureBookings = await this.findFutureStaffBookings(staff.id, today);
+    const futureBookings = await this.findFutureStaffBookings(staff.id, today, repos);
     if (futureBookings.length > 0) {
       throw new ConflictException({
         message: 'Dieses Teammitglied hat noch anstehende Termine.',
@@ -444,7 +526,7 @@ export class StaffService {
       });
     }
 
-    await this.staffRepo.softRemove(staff);
+    await repos.staff.softRemove(staff);
     return { deleted: true };
   }
 
@@ -455,7 +537,8 @@ export class StaffService {
   ): Promise<Record<string, unknown>> {
     const provider = await this.getProviderForUser(userId);
     this.assertFeatureEnabled(provider);
-    const staff = await this.findStaffOrFail(provider.id, staffId);
+    const repos = this.reposFor();
+    const staff = await this.findStaffOrFail(provider.id, staffId, repos);
 
     const startDate = dto.startDate.slice(0, 10);
     const endDate = dto.endDate.slice(0, 10);
@@ -463,7 +546,7 @@ export class StaffService {
       throw new BadRequestException('Das Enddatum darf nicht vor dem Startdatum liegen.');
     }
 
-    const block = this.timeBlockRepo.create({
+    const block = repos.timeBlock.create({
       providerId: provider.id,
       staffId: staff.id,
       startDate,
@@ -471,9 +554,9 @@ export class StaffService {
       isAllDay: true,
       reason: dto.reason,
     });
-    const saved = await this.timeBlockRepo.save(block);
+    const saved = await repos.timeBlock.save(block);
 
-    const conflicts = await this.findStaffBookingsInRange(staff.id, startDate, endDate);
+    const conflicts = await this.findStaffBookingsInRange(staff.id, startDate, endDate, repos);
 
     return {
       id: saved.id,
@@ -489,13 +572,14 @@ export class StaffService {
   async deleteAbsence(userId: string, staffId: string, blockId: string): Promise<void> {
     const provider = await this.getProviderForUser(userId);
     this.assertFeatureEnabled(provider);
-    const staff = await this.findStaffOrFail(provider.id, staffId);
+    const repos = this.reposFor();
+    const staff = await this.findStaffOrFail(provider.id, staffId, repos);
 
-    const block = await this.timeBlockRepo.findOne({
+    const block = await repos.timeBlock.findOne({
       where: { id: blockId, staffId: staff.id, providerId: provider.id },
     });
     if (!block) throw new NotFoundException('Abwesenheit nicht gefunden.');
-    await this.timeBlockRepo.remove(block);
+    await repos.timeBlock.remove(block);
   }
 
   async getSetupStatus(userId: string): Promise<{
@@ -505,17 +589,20 @@ export class StaffService {
     missing: string[];
   }> {
     const provider = await this.getProviderForUser(userId);
-    const featureEnabled = isTeamFeatureEnabled(provider.id);
-    const supportsTeam = TEAM_PROVIDER_TYPES.includes(provider.providerType);
+    const repos = this.reposFor();
+    // Fix HAI-9 #3: other provider types report featureEnabled:false too, so the app
+    // hides the Team menu.
+    const featureEnabled =
+      isTeamFeatureEnabled(provider.id) && TEAM_PROVIDER_TYPES.includes(provider.providerType);
 
-    const staffList = await this.staffRepo.find({
+    const staffList = await repos.staff.find({
       where: { providerId: provider.id },
       relations: ['services'],
     });
 
     const staffIds = staffList.map((s) => s.id);
     const scheduleRows = staffIds.length
-      ? await this.staffScheduleRepo.find({ where: { staffId: In(staffIds) } })
+      ? await repos.staffSchedule.find({ where: { staffId: In(staffIds) } })
       : [];
 
     const openDaysByStaff = new Map<string, number>();
@@ -525,7 +612,7 @@ export class StaffService {
       }
     }
 
-    const teamMode = featureEnabled && supportsTeam && staffList.length > 0;
+    const teamMode = featureEnabled && staffList.length > 0;
 
     const missing: string[] = [];
     if (staffList.length === 0) missing.push('staff');
@@ -551,17 +638,22 @@ export class StaffService {
    * staff day). The salon hours are read from the DB (the saved schedule), so a
    * weekday missing from the request keeps its saved salon hours. Returns the staff
    * whose schedule changed. Bookings are untouched.
+   *
+   * Fix HAI-9 #9: runs inside the caller's salon-hours transaction (`manager`), which
+   * already holds the provider's advisory lock — never open a transaction here.
    */
   async clipStaffSchedulesToSalonHours(
     provider: Provider,
+    manager: EntityManager,
   ): Promise<Array<{ id: string; displayName: string }>> {
-    const staffList = await this.staffRepo.find({ where: { providerId: provider.id } });
+    const repos = this.reposFor(manager);
+    const staffList = await repos.staff.find({ where: { providerId: provider.id } });
     if (staffList.length === 0) return [];
 
-    const salonByDay = await this.salonHoursByDay(provider.id);
+    const salonByDay = await this.salonHoursByDay(provider.id, repos);
 
     const staffIds = staffList.map((s) => s.id);
-    const scheduleRows = await this.staffScheduleRepo.find({ where: { staffId: In(staffIds) } });
+    const scheduleRows = await repos.staffSchedule.find({ where: { staffId: In(staffIds) } });
     const rowsByStaff = new Map<string, StaffSchedule[]>();
     for (const row of scheduleRows) {
       const arr = rowsByStaff.get(row.staffId) ?? [];
@@ -616,7 +708,7 @@ export class StaffService {
       }
 
       if (changed) {
-        await this.staffScheduleRepo.save(rows);
+        await repos.staffSchedule.save(rows);
         clipped.push({ id: staff.id, displayName: staff.displayName });
       }
     }
