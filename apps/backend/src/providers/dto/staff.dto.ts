@@ -12,9 +12,11 @@ import {
   IsString,
   IsUUID,
   Length,
+  Matches,
   MaxLength,
   Min,
   Max,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { ABSENCE_REASONS } from '../staff-constants';
@@ -26,9 +28,24 @@ const toHhMm = ({ value }: { value: unknown }) => {
   return m ? m[1] : value;
 };
 
+/** Fix HAI-9 #4: a clock value must be a real wall-clock time ("24:00" / "09:60" / "9:00" are 400). */
+const HH_MM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** Trimmed before validation, so a whitespace-only name is empty (fix HAI-9 #5). */
+const trimmed = ({ value }: { value: unknown }) => {
+  if (typeof value !== 'string') return value;
+  return value.trim();
+};
+
 /** Empty / whitespace-only strings become undefined so @IsOptional() skips them. */
 const emptyToUndefined = ({ value }: { value: unknown }) => {
   if (typeof value === 'string' && value.trim() === '') return undefined;
+  return value;
+};
+
+/** Empty / whitespace-only strings become null, so PATCH can clear a value (fix HAI-9 #7). */
+const emptyToNull = ({ value }: { value: unknown }) => {
+  if (typeof value === 'string' && value.trim() === '') return null;
   return value;
 };
 
@@ -39,24 +56,26 @@ export class StaffScheduleDayDto {
   @Max(6)
   dayOfWeek: number;
 
-  @Type(() => Boolean)
   @IsBoolean()
   isOpen: boolean;
 
   @IsOptional()
   @Transform(toHhMm)
-  @IsString()
-  @MaxLength(5)
+  @Matches(HH_MM, {
+    message: 'Die Uhrzeit muss im Format HH:mm zwischen 00:00 und 23:59 liegen.',
+  })
   openTime?: string;
 
   @IsOptional()
   @Transform(toHhMm)
-  @IsString()
-  @MaxLength(5)
+  @Matches(HH_MM, {
+    message: 'Die Uhrzeit muss im Format HH:mm zwischen 00:00 und 23:59 liegen.',
+  })
   closeTime?: string;
 }
 
 export class CreateStaffDto {
+  @Transform(trimmed)
   @IsString()
   @Length(1, 60, { message: 'Der Name muss 1 bis 60 Zeichen lang sein.' })
   displayName: string;
@@ -73,7 +92,6 @@ export class CreateStaffDto {
   email?: string;
 
   @IsOptional()
-  @Type(() => Boolean)
   @IsBoolean()
   emailConsent?: boolean;
 
@@ -91,13 +109,14 @@ export class CreateStaffDto {
   schedule: StaffScheduleDayDto[];
 
   @IsOptional()
-  @Type(() => Boolean)
   @IsBoolean()
   isOwner?: boolean;
 }
 
 export class UpdateStaffDto {
-  @IsOptional()
+  /** Fix HAI-9 #8: `null` is not a valid way to "unset" a non-nullable field. */
+  @ValidateIf((o: UpdateStaffDto) => o.displayName !== undefined)
+  @Transform(trimmed)
   @IsString()
   @Length(1, 60, { message: 'Der Name muss 1 bis 60 Zeichen lang sein.' })
   displayName?: string;
@@ -105,26 +124,26 @@ export class UpdateStaffDto {
   @IsOptional()
   @IsString()
   @MaxLength(2000)
-  avatarUrl?: string;
+  avatarUrl?: string | null;
 
+  /** Fix HAI-9 #7: "" (or null) clears the e-mail; omitting the field keeps it. */
   @IsOptional()
-  @Transform(emptyToUndefined)
+  @Transform(emptyToNull)
   @IsEmail({}, { message: 'Bitte gib eine gültige E-Mail-Adresse ein.' })
   @MaxLength(254)
-  email?: string;
+  email?: string | null;
 
-  @IsOptional()
-  @Type(() => Boolean)
+  @ValidateIf((o: UpdateStaffDto) => o.emailConsent !== undefined)
   @IsBoolean()
   emailConsent?: boolean;
 
-  @IsOptional()
+  @ValidateIf((o: UpdateStaffDto) => o.serviceIds !== undefined)
   @IsArray()
   @ArrayMinSize(1, { message: 'Bitte wähle mindestens einen Service aus.' })
   @IsUUID('4', { each: true })
   serviceIds?: string[];
 
-  @IsOptional()
+  @ValidateIf((o: UpdateStaffDto) => o.schedule !== undefined)
   @IsArray()
   @ArrayUnique((day: StaffScheduleDayDto) => day.dayOfWeek, {
     message: 'Jeder Wochentag darf nur einmal vorkommen.',
@@ -133,8 +152,7 @@ export class UpdateStaffDto {
   @Type(() => StaffScheduleDayDto)
   schedule?: StaffScheduleDayDto[];
 
-  @IsOptional()
-  @Type(() => Boolean)
+  @ValidateIf((o: UpdateStaffDto) => o.isBookable !== undefined)
   @IsBoolean()
   isBookable?: boolean;
 }

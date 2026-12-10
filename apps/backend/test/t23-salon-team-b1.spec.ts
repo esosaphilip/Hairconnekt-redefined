@@ -10,6 +10,8 @@ import { createTestProvider, createTestClient, futureDate } from './test-factori
 import { Booking, BookingStatus } from '../src/entities/booking.entity';
 import { Staff } from '../src/entities/staff.entity';
 import { TimeBlock } from '../src/entities/time-block.entity';
+import { ProviderType } from '../src/entities/provider.entity';
+import { StaffService } from '../src/providers/staff.service';
 import {
   getSalonTeamMode,
   getSalonTeamModeProviderIds,
@@ -634,6 +636,60 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
       .expect(204);
   }));
 
+  // Post-commit review: a staff absence is stored as a `time_blocks` row with `staffId`
+  // set. It must never be read as a provider-wide block — otherwise one person's holiday
+  // blanks the whole salon's public slots (and blocks every booking).
+  it('a staff absence does not blank the whole salon slots, but a provider-wide block does', runTest(async () => {
+    setMode('on');
+    const { token, provider, services } = await createTestProvider(ctx.dataSource);
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Anna',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1, 2, 3, 4, 5, 6]),
+      })
+      .expect(201);
+    const staffId = created.body.id;
+
+    const date = futureDate(7);
+
+    const baseline = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/slots?date=${date}`)
+      .expect(200);
+    expect(baseline.body.slots.length).toBeGreaterThan(0);
+
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/providers/me/staff/${staffId}/absences`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ startDate: date, endDate: date, reason: 'Urlaub' })
+      .expect(201);
+
+    const afterStaffAbsence = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/slots?date=${date}`)
+      .expect(200);
+    expect(afterStaffAbsence.body.slots.length).toBeGreaterThan(0);
+
+    // A genuine provider-wide all-day block (staffId NULL) still blanks the whole day.
+    const blockRepo = ctx.dataSource.getRepository(TimeBlock);
+    await blockRepo.save(
+      blockRepo.create({
+        providerId: provider.id,
+        startDate: date,
+        endDate: date,
+        isAllDay: true,
+        reason: 'Sonstiges',
+      }),
+    );
+
+    const afterProviderBlock = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/slots?date=${date}`)
+      .expect(200);
+    expect(afterProviderBlock.body.slots).toHaveLength(0);
+  }));
+
   // Review HAI-8 #2: deleting a staff row must also remove its absences — never
   // leave a block behind that would read as a whole-salon block (staffId NULL).
   it('a hard-deleted staff row also removes its absence rows', runTest(async () => {
@@ -845,6 +901,357 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
     expect(res.body.clippedStaff).toEqual([]);
   }));
 
+  // ══════════════════════════════════════════════════════════════════════════
+  // HAI-9 — CodeRabbit follow-up fixes from PR #65
+  // ══════════════════════════════════════════════════════════════════════════
+
+  // HAI-9 #1 — rollback safety: the newer migration's down() deletes staff absences
+  // (staffId NOT NULL) while provider-wide blocks stay, and it leaves the B1 tables.
+  it('HAI-9 #1: the rollback-safety migration down() deletes staff absences and keeps provider blocks', runTest(async () => {
+    setMode('on');
+    const { token, provider, services } = await createTestProvider(ctx.dataSource);
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna', serviceIds: [services[0].id], schedule: staffSchedule([1]) })
+      .expect(201);
+    const staffId = created.body.id;
+
+    const date = futureDate(7);
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/providers/me/staff/${staffId}/absences`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ startDate: date, endDate: date, reason: 'Urlaub' })
+      .expect(201);
+
+    const blockRepo = ctx.dataSource.getRepository(TimeBlock);
+    const providerBlock = await blockRepo.save(
+      blockRepo.create({
+        providerId: provider.id,
+        startDate: date,
+        endDate: date,
+        isAllDay: true,
+        reason: 'Sonstiges',
+      }),
+    );
+
+    expect(await blockRepo.count()).toBe(2);
+
+    // The newest migration is the HAI-9 rollback-safety one.
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' });
+
+    const afterDown = await blockRepo.find();
+    expect(afterDown).toHaveLength(1);
+    expect(afterDown[0].id).toBe(providerBlock.id);
+    expect(afterDown[0].staffId).toBeNull();
+    // Its down() touches no schema: the B1 team tables are still there.
+    const staffTable = await ctx.dataSource.query(`SELECT to_regclass('public."staff"') AS t`);
+    expect(staffTable[0].t).not.toBeNull();
+
+    // Restore the migration so the rest of the suite keeps the full schema.
+    await ctx.dataSource.runMigrations({ transaction: 'each' });
+    const restored = await blockRepo.find();
+    expect(restored.map((b) => b.id)).toEqual([providerBlock.id]);
+  }));
+
+  // HAI-9 #3 — only salon/barber providers may use the team endpoints.
+  it('HAI-9 #3: a non-salon provider type gets 403 FEATURE_DISABLED and featureEnabled:false', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource, {
+      providerOverrides: { providerType: ProviderType.FREELANCER },
+    });
+
+    const listRes = await request(ctx.app.getHttpServer())
+      .get('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(403);
+    expect(listRes.body.errorCode).toBe('FEATURE_DISABLED');
+
+    const createRes = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna', serviceIds: [services[0].id], schedule: staffSchedule([1]) });
+    expect(createRes.status).toBe(403);
+    expect(createRes.body.errorCode).toBe('FEATURE_DISABLED');
+
+    const setup = await request(ctx.app.getHttpServer())
+      .get('/api/v1/providers/me/setup-status')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(setup.body.featureEnabled).toBe(false);
+    expect(setup.body.teamMode).toBe(false);
+  }));
+
+  // HAI-9 #4 — clock values must be real wall-clock times.
+  it('HAI-9 #4: rejects invalid clock values (24:00, 09:60, 9:00)', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+
+    const invalid: Array<[string, string]> = [
+      ['24:00', '18:00'],
+      ['09:00', '09:60'],
+      ['9:00', '18:00'],
+    ];
+    for (const [open, close] of invalid) {
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/providers/me/staff')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          displayName: 'Anna',
+          serviceIds: [services[0].id],
+          schedule: staffSchedule([1], open, close),
+        })
+        .expect(400);
+    }
+  }));
+
+  // HAI-9 #5 — displayName is trimmed before validation.
+  it('HAI-9 #5: trims displayName and rejects whitespace-only names on create and update', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+
+    await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: '   ', serviceIds: [services[0].id], schedule: staffSchedule([1]) })
+      .expect(400);
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: '  Anna  ', serviceIds: [services[0].id], schedule: staffSchedule([1]) })
+      .expect(201);
+    expect(created.body.displayName).toBe('Anna');
+
+    await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/providers/me/staff/${created.body.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: '   ' })
+      .expect(400);
+  }));
+
+  // HAI-9 #6 — booleans accept only real JSON booleans.
+  it('HAI-9 #6: rejects coerced strings/numbers for boolean fields', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const base = { displayName: 'Anna', serviceIds: [services[0].id] };
+    const badValues: unknown[] = ['true', 'false', 1, 0];
+
+    for (const value of badValues) {
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/providers/me/staff')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ ...base, schedule: staffSchedule([1]), emailConsent: value })
+        .expect(400);
+
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/providers/me/staff')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ ...base, schedule: staffSchedule([1]), isOwner: value })
+        .expect(400);
+
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/providers/me/staff')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          ...base,
+          schedule: [{ dayOfWeek: 1, isOpen: value, openTime: '09:00', closeTime: '18:00' }],
+        })
+        .expect(400);
+    }
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ ...base, schedule: staffSchedule([1]) })
+      .expect(201);
+
+    for (const value of badValues) {
+      await request(ctx.app.getHttpServer())
+        .patch(`/api/v1/providers/me/staff/${created.body.id}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ isBookable: value })
+        .expect(400);
+      await request(ctx.app.getHttpServer())
+        .patch(`/api/v1/providers/me/staff/${created.body.id}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ emailConsent: value })
+        .expect(400);
+    }
+  }));
+
+  // HAI-9 #7 — an empty e-mail on PATCH clears address, consent and opt-out.
+  it('HAI-9 #7: PATCH with an empty e-mail clears the address, consent and opt-out', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Anna',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1]),
+        email: 'anna@example.test',
+        emailConsent: true,
+      })
+      .expect(201);
+    expect(created.body.emailStatus).toBe('active');
+
+    const cleared = await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/providers/me/staff/${created.body.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ email: '' })
+      .expect(200);
+    expect(cleared.body.email).toBeNull();
+    expect(cleared.body.emailStatus).toBe('none');
+
+    const row = await ctx.dataSource.getRepository(Staff).findOneByOrFail({ id: created.body.id });
+    expect(row.email).toBeNull();
+    expect(row.emailConsentAt).toBeNull();
+    expect(row.emailOptOutAt).toBeNull();
+  }));
+
+  // HAI-9 #8 — null is rejected for non-nullable PATCH fields; avatarUrl may be cleared.
+  it('HAI-9 #8: PATCH rejects null for non-nullable fields but allows clearing avatarUrl', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna', serviceIds: [services[0].id], schedule: staffSchedule([1]) })
+      .expect(201);
+    const staffId = created.body.id;
+
+    for (const body of [
+      { displayName: null },
+      { serviceIds: null },
+      { schedule: null },
+      { isBookable: null },
+      { emailConsent: null },
+    ]) {
+      await request(ctx.app.getHttpServer())
+        .patch(`/api/v1/providers/me/staff/${staffId}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send(body)
+        .expect(400);
+    }
+
+    const cleared = await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/providers/me/staff/${staffId}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ avatarUrl: null })
+      .expect(200);
+    expect(cleared.body.avatarUrl).toBeNull();
+  }));
+
+  // HAI-9 #9 — a salon-hours change and a staff PATCH take the same advisory lock, so
+  // they serialise: whatever the order, the staff hours end up inside the salon hours.
+  it('HAI-9 #9: a concurrent salon-hours narrowing and staff PATCH keep staff hours inside the salon', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna', serviceIds: [services[0].id], schedule: staffSchedule([1], '09:00', '18:00') })
+      .expect(201);
+    const staffId = created.body.id;
+
+    const [salonRes, patchRes] = await Promise.all([
+      request(ctx.app.getHttpServer())
+        .put('/api/v1/providers/me/availability')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ schedule: [{ dayOfWeek: 1, isOpen: true, openTime: '10:00', closeTime: '12:00' }] }),
+      request(ctx.app.getHttpServer())
+        .patch(`/api/v1/providers/me/staff/${staffId}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ schedule: staffSchedule([1], '09:00', '18:00') }),
+    ]);
+
+    expect(salonRes.status).toBe(200);
+    // Either the PATCH ran first (200 → clipped afterwards) or it was rejected (400).
+    expect([200, 400]).toContain(patchRes.status);
+
+    const listRes = await request(ctx.app.getHttpServer())
+      .get('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const monday = (
+      listRes.body[0].schedule as Array<{ dayOfWeek: number; isOpen: boolean; openTime: string | null; closeTime: string | null }>
+    ).find((d) => d.dayOfWeek === 1)!;
+    expect(monday.isOpen).toBe(true);
+    expect((monday.openTime ?? '') >= '10:00').toBe(true);
+    expect((monday.closeTime ?? '') <= '12:00').toBe(true);
+  }));
+
+  // HAI-9 #10 — a failed schedule save must roll the staff row back (no partial create).
+  it('HAI-9 #10: a failed schedule save leaves no staff row behind', runTest(async () => {
+    setMode('on');
+    const { token, services } = await createTestProvider(ctx.dataSource);
+
+    const staffService = ctx.app.get(StaffService);
+    const spy = jest.spyOn(
+      staffService as unknown as { saveStaffSchedule: (...args: unknown[]) => Promise<void> },
+      'saveStaffSchedule',
+    );
+    spy.mockRejectedValueOnce(new Error('forced schedule failure'));
+
+    const res = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna', serviceIds: [services[0].id], schedule: staffSchedule([1]) });
+    spy.mockRestore();
+
+    expect(res.status).toBe(500);
+    expect(await ctx.dataSource.getRepository(Staff).count()).toBe(0);
+  }));
+
+  // HAI-9 #11 — the owner's block list shows only the salon's own blocks.
+  it('HAI-9 #11: the provider block list hides staff absences and block delete refuses them', runTest(async () => {
+    setMode('on');
+    const { token, provider, services } = await createTestProvider(ctx.dataSource);
+
+    const created = await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ displayName: 'Anna', serviceIds: [services[0].id], schedule: staffSchedule([1]) })
+      .expect(201);
+    const staffId = created.body.id;
+
+    const date = futureDate(7);
+    const absence = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/providers/me/staff/${staffId}/absences`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ startDate: date, endDate: date, reason: 'Urlaub' })
+      .expect(201);
+
+    const blockRepo = ctx.dataSource.getRepository(TimeBlock);
+    const providerBlock = await blockRepo.save(
+      blockRepo.create({
+        providerId: provider.id,
+        startDate: date,
+        endDate: date,
+        isAllDay: true,
+        reason: 'Sonstiges',
+      }),
+    );
+
+    const listRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/me/blocks?from=${date}&to=${date}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const ids = (listRes.body as Array<{ id: string }>).map((b) => b.id);
+    expect(ids).toContain(providerBlock.id);
+    expect(ids).not.toContain(absence.body.id);
+
+    // A staff absence is not deletable through the old block screen.
+    await request(ctx.app.getHttpServer())
+      .delete(`/api/v1/providers/me/blocks/${absence.body.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(404);
+  }));
+
   // ── Migration up / down / up ──────────────────────────────────────────────
   it('migration up → down → up works on the test DB', runTest(async () => {
     const relationExists = async (name: string): Promise<boolean> => {
@@ -864,6 +1271,13 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
     expect(await relationExists('uq_staff_userId_active')).toBe(true);
     // Review HAI-8 #2: a deleted staff row takes its blocks with it.
     expect(await fkDeleteRule('FK_time_blocks_staffId')).toBe('CASCADE');
+
+    // HAI-9 #1 added a newer, schema-less migration on top, so the B1 migration is now
+    // the second-newest. The first undo reverts HAI-9's (its down() only deletes staff
+    // absences, no schema change), the second reverts B1 (drops the team tables).
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' });
+    expect(await relationExists('staff')).toBe(true);
+    expect(await relationExists('staff_schedules')).toBe(true);
 
     await ctx.dataSource.undoLastMigration({ transaction: 'each' });
     expect(await relationExists('staff')).toBe(false);

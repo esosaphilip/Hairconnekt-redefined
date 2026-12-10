@@ -3,7 +3,7 @@ import {
 } from '@nestjs/common';
 import { MAX_PAGE_SIZE } from '../common/pagination';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Not, In, Brackets } from 'typeorm';
+import { Repository, Not, In, IsNull, Brackets } from 'typeorm';
 import { Provider, ProviderStatus } from '../entities/provider.entity';
 import { PortfolioImage } from '../entities/portfolio-image.entity';
 import { User } from '../entities/user.entity';
@@ -17,7 +17,7 @@ import { RegisterProviderDto } from './dto/register-provider.dto';
 import { GeocodingService } from '../common/geocoding/geocoding.service';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
 import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
-import { TEAM_PROVIDER_TYPES } from './staff-constants';
+import { TEAM_PROVIDER_TYPES, staffHoursLockKey } from './staff-constants';
 import { StaffService } from './staff.service';
 import { isPublicProviderStatus, toPublicProviderProfile } from './public-provider';
 
@@ -452,42 +452,58 @@ export class ProvidersService {
   // --- Availability (weekly schedule) ---
   async updateAvailabilitySchedule(userId: string, body: { schedule: any[]; bufferMinutes?: number }) {
     const provider = await this.getMe(userId);
-    for (const day of body.schedule) {
-      let schedule = await this.availabilityRepo.findOne({
-        where: { providerId: provider.id, dayOfWeek: day.dayOfWeek }
-      });
-      if (!schedule) {
-        schedule = this.availabilityRepo.create({
-          providerId: provider.id,
-          dayOfWeek: day.dayOfWeek,
+
+    // Fix HAI-9 #9: the salon hours save and the staff clipping must run as ONE transaction
+    // that first takes this provider's staff-hours advisory lock — the same key used by staff
+    // create/update — so a staff save can never be validated against salon hours that change
+    // in between. Classic mode's response keys are unchanged.
+    return this.providerRepo.manager.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        staffHoursLockKey(provider.id),
+      ]);
+
+      const availabilityRepo = manager.getRepository(AvailabilitySchedule);
+      for (const day of body.schedule) {
+        let schedule = await availabilityRepo.findOne({
+          where: { providerId: provider.id, dayOfWeek: day.dayOfWeek }
         });
+        if (!schedule) {
+          schedule = availabilityRepo.create({
+            providerId: provider.id,
+            dayOfWeek: day.dayOfWeek,
+          });
+        }
+        schedule.isOpen = day.isOpen;
+        schedule.openTime = day.openTime;
+        schedule.closeTime = day.closeTime;
+        await availabilityRepo.save(schedule);
       }
-      schedule.isOpen = day.isOpen;
-      schedule.openTime = day.openTime;
-      schedule.closeTime = day.closeTime;
-      await this.availabilityRepo.save(schedule);
-    }
-    if (body.bufferMinutes !== undefined) {
-      provider.bufferMinutes = body.bufferMinutes;
-      await this.providerRepo.save(provider);
-    }
+      if (body.bufferMinutes !== undefined) {
+        provider.bufferMinutes = body.bufferMinutes;
+        await manager.getRepository(Provider).save(provider);
+      }
 
-    const result = await this.getAvailabilitySchedule(userId);
+      const saved = await availabilityRepo.find({
+        where: { providerId: provider.id },
+        order: { dayOfWeek: 'ASC' },
+      });
+      const result = { schedule: saved, bufferMinutes: provider.bufferMinutes };
 
-    // Spec 1.0.7 §3.1: only in team mode, clip each staff member's working days to the
-    // salon hours now saved in the DB (a now-closed salon day closes the staff day) and
-    // report who changed. Bookings are untouched. Classic mode: response unchanged.
-    const supportsTeam = TEAM_PROVIDER_TYPES.includes(provider.providerType);
-    if (
-      isTeamFeatureEnabled(provider.id) &&
-      supportsTeam &&
-      (await this.staffService.hasNonDeletedStaff(provider.id))
-    ) {
-      const clippedStaff = await this.staffService.clipStaffSchedulesToSalonHours(provider);
-      return { ...result, clippedStaff };
-    }
+      // Spec 1.0.7 §3.1: only in team mode, clip each staff member's working days to the
+      // salon hours now saved in the DB (a now-closed salon day closes the staff day) and
+      // report who changed. Bookings are untouched. Classic mode: response unchanged.
+      const supportsTeam = TEAM_PROVIDER_TYPES.includes(provider.providerType);
+      if (
+        isTeamFeatureEnabled(provider.id) &&
+        supportsTeam &&
+        (await this.staffService.hasNonDeletedStaff(provider.id))
+      ) {
+        const clippedStaff = await this.staffService.clipStaffSchedulesToSalonHours(provider, manager);
+        return { ...result, clippedStaff };
+      }
 
-    return result;
+      return result;
+    });
   }
 
   async getAvailabilitySchedule(userId: string) {
@@ -597,9 +613,13 @@ export class ProvidersService {
         return d.toISOString().split('T')[0];
       })();
 
+    // Fix HAI-9 #11 — the owner's block list is the salon's own blocks only. A team
+    // member's absence (staffId set, spec 1.0.7 §1.4) is managed via the staff endpoints
+    // and must not show up here.
     return this.timeBlockRepo
       .createQueryBuilder('block')
       .where('block.providerId = :providerId', { providerId: provider.id })
+      .andWhere('block.staffId IS NULL')
       .andWhere('block.startDate <= :to', { to: toDate })
       .andWhere('block.endDate >= :from', { from: fromDate })
       .orderBy('block.startDate', 'ASC')
@@ -614,8 +634,10 @@ export class ProvidersService {
 
   async deleteTimeBlock(userId: string, blockId: string) {
     const provider = await this.getMe(userId);
+    // Fix HAI-9 #11 — this endpoint deletes the salon's own blocks only; a staff absence
+    // (staffId set) must not be deletable through the old block screen.
     const block = await this.timeBlockRepo.findOne({
-      where: { id: blockId, providerId: provider.id },
+      where: { id: blockId, providerId: provider.id, staffId: IsNull() },
     });
     if (!block) throw new NotFoundException('Time block not found');
     await this.timeBlockRepo.remove(block);
@@ -849,6 +871,9 @@ export class ProvidersService {
       .where('block.providerId = :providerId', { providerId })
       .andWhere('block.startDate <= :date', { date: dateParam })
       .andWhere('block.endDate >= :date', { date: dateParam })
+      // Fix HAI-9 #11 — provider-wide blocks only: a team member's absence (staffId set,
+      // spec 1.0.7 §1.4) must not blank the whole salon's public slots.
+      .andWhere('block.staffId IS NULL')
       .getMany();
 
     const hasAllDayBlock = timeBlocks.some((b) => b.isAllDay);

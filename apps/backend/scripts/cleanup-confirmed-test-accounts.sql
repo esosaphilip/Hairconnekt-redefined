@@ -43,8 +43,10 @@
 --    13. password_reset_requests (userId → users.id, onDelete: CASCADE)
 --    14. email_verifications (userId → users.id column)
 --    15. addresses           (userId → users.id)
---    16. providers           (userId → users.id — delete BEFORE users because provider FK references user)
---    17. users               (the root row — last)
+--    16. staff               (providerId → providers.id, no ON DELETE clause — delete BEFORE providers;
+--                             hard delete incl. soft-deleted rows, staff_schedules/staff_services CASCADE)
+--    17. providers           (userId → users.id — delete BEFORE users because provider FK references user)
+--    18. users               (the root row — last)
 -- =====================================================================
 
 -- =====================================================================
@@ -434,7 +436,24 @@ WITH target_users AS (
 -- 15. addresses (userId → users)
 DELETE FROM "addresses" WHERE "userId" IN (SELECT id FROM target_users);
 
--- 16. providers (MUST delete BEFORE users because providers.userId FK references users.id)
+-- 16. staff (providerId → providers, no ON DELETE clause: MUST delete BEFORE providers.
+--     Hard delete, so soft-deleted rows go too; staff_schedules / staff_services follow
+--     via ON DELETE CASCADE.)
+WITH target_users AS (
+  SELECT UNNEST(ARRAY[
+    '8c5a46f5-a37f-45e9-8ff9-0f40ecf1c899'::uuid,
+    '38393b09-e989-4484-9d44-6c5e0e377d1d'::uuid,
+    '798ede9b-29b3-4353-a0e5-e492148d8599'::uuid,
+    '076e5624-905d-4c71-877c-ae3fdc67c98c'::uuid,
+    '690562e6-0066-41cd-a2f6-5d5959020dfa'::uuid
+  ]) AS id
+),
+target_providers AS (
+  SELECT p.id AS id FROM "providers" p JOIN target_users tu ON p."userId" = tu.id
+)
+DELETE FROM "staff" WHERE "providerId" IN (SELECT id FROM target_providers);
+
+-- 17. providers (MUST delete BEFORE users because providers.userId FK references users.id)
 DELETE FROM "providers"
 WHERE "userId" IN (
   '8c5a46f5-a37f-45e9-8ff9-0f40ecf1c899',
@@ -444,7 +463,7 @@ WHERE "userId" IN (
   '690562e6-0066-41cd-a2f6-5d5959020dfa'
 );
 
--- 17. users (LAST — the 5 root rows)
+-- 18. users (LAST — the 5 root rows)
 DELETE FROM "users"
 WHERE id IN (
   '8c5a46f5-a37f-45e9-8ff9-0f40ecf1c899',
