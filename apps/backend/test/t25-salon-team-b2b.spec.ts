@@ -28,6 +28,14 @@ import { getBerlinToday, getBerlinNowMinutes } from '../src/common/utils/berlin-
 /** Deterministic, collision-free booking numbers (same pattern as t24). */
 let directBookingSeq = 0;
 
+/**
+ * HAI-16 §C.10: the two owner routes now use a 60 s throttle window, so the global
+ * IP-based guard would accumulate across the whole suite from one localhost IP. Every
+ * throttled call gets its own client IP so only the per-user guard is under test.
+ */
+let throttleIpSeq = 0;
+const nextClientIp = () => `203.0.113.${(throttleIpSeq++ % 250) + 1}`;
+
 /** Seven-day weekly hours (0 = Sunday). `openDays` are open `open`–`close`. */
 function weekly(openDays: number[], open = '10:00', close = '18:00') {
   return Array.from({ length: 7 }, (_, day) => {
@@ -51,6 +59,7 @@ function addDaysLocal(dateStr: string, days: number): string {
 const MON_SAT = [1, 2, 3, 4, 5, 6];
 const WED = () => futureDateOnWeekday(3, 7);
 const THU = () => futureDateOnWeekday(4, 8);
+const FRI = () => futureDateOnWeekday(5, 9);
 
 /**
  * Existing top-level keys of a booking response for a provider caller.
@@ -256,18 +265,33 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
       bookingId,
     ]);
 
-  /** A Berlin wall-clock slot `minutesAgo` minutes in the past. */
-  const berlinSlotMinutesAgo = (minutesAgo: number) => {
-    const now = new Date();
-    let target = getBerlinNowMinutes(now) - minutesAgo;
-    let date = getBerlinToday(now);
-    if (target < 0) {
-      target += 24 * 60;
-      date = addDaysLocal(date, -1);
-    }
-    const h = Math.floor(target / 60).toString().padStart(2, '0');
-    const m = (target % 60).toString().padStart(2, '0');
-    return { date, time: `${h}:${m}` };
+  /** HAI-16 §B.7: forces `pendingSince` on a booking row (expiry-clock tests). */
+  const setPendingSince = (bookingId: string, when: Date) =>
+    ctx.dataSource.query('UPDATE bookings SET "pendingSince" = $1 WHERE id = $2', [
+      when.toISOString(),
+      bookingId,
+    ]);
+
+  /**
+   * HAI-16 §B.7: sets both halves of the team expiry clock in one instant, so a test
+   * never depends on which of the two columns the scheduler prefers.
+   */
+  const setExpiryClock = async (bookingId: string, when: Date) => {
+    await setCreatedAt(bookingId, when);
+    await setPendingSince(bookingId, when);
+  };
+
+  /**
+   * HAI-16 §D.14: a Berlin wall-clock slot `minutesAgo` from the current *instant*
+   * (`Date.now() - minutesAgo`), formatted in Berlin time — never wall-clock subtraction
+   * on the current minute.
+   */
+  const berlinSlotFromInstant = (minutesAgo: number) => {
+    const t = new Date(Date.now() - minutesAgo * 60 * 1000);
+    const mins = getBerlinNowMinutes(t);
+    const h = Math.floor(mins / 60).toString().padStart(2, '0');
+    const m = (mins % 60).toString().padStart(2, '0');
+    return { date: getBerlinToday(t), time: `${h}:${m}` };
   };
 
   const clientNotifications = (userId: string) =>
@@ -275,6 +299,26 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
 
   const bookingRow = (id: string) =>
     ctx.dataSource.getRepository(Booking).findOneByOrFail({ id });
+
+  /**
+   * HAI-16 §A: simulates a concurrent write that lands after the outer read but before
+   * the provider-day lock — the gap the row lock (`SELECT … FOR UPDATE`) closes.
+   * `before` runs exactly once, in front of the first lock attempt.
+   */
+  const raceBeforeLock = (before: () => Promise<void>) => {
+    const bookingsService = ctx.module.get(BookingsService) as any;
+    const realLock = bookingsService.runWithProviderDayLock.bind(bookingsService);
+    let applied = false;
+    return jest
+      .spyOn(bookingsService, 'runWithProviderDayLock')
+      .mockImplementation(async (providerId: string, date: string, work: any) => {
+        if (!applied) {
+          applied = true;
+          await before();
+        }
+        return realLock(providerId, date, work);
+      });
+  };
 
   // ── HTTP helpers ──────────────────────────────────────────────────────────
 
@@ -288,12 +332,14 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
     request(ctx.app.getHttpServer())
       .patch(`/api/v1/providers/me/bookings/${id}/staff`)
       .set('Authorization', `Bearer ${token}`)
+      .set('X-Forwarded-For', nextClientIp())
       .send(body);
 
   const bulkComplete = (token: string, bookingIds: string[]) =>
     request(ctx.app.getHttpServer())
       .post('/api/v1/providers/me/bookings/complete')
       .set('Authorization', `Bearer ${token}`)
+      .set('X-Forwarded-For', nextClientIp())
       .send({ bookingIds });
 
   const reschedule = (token: string, id: string, body: Record<string, unknown>) =>
@@ -636,7 +682,12 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
     await reassign(token, c.id, { staffId: staff[2].id }).expect(200);
     const afterC = await clientNotifications(clientUser.id);
     expect(afterC.length).toBe(beforeC + 1);
-    expect(afterC.some((n) => n.bodyDe.includes('Zoe'))).toBe(true);
+    // HAI-16 §D.15: pin the push to THIS booking before checking the name.
+    const pushC = afterC.find(
+      (n) => n.type === 'booking_staff_changed' && n.data?.bookingId === c.id,
+    );
+    expect(pushC).toBeDefined();
+    expect(pushC?.bodyDe).toContain('Zoe');
   }));
 
   // 10
@@ -877,7 +928,7 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
 
   // 18
   it('18. classic keeps the 30-minute rule without a push while a team booking expires in the same run', runTest(async () => {
-    const overdue = berlinSlotMinutesAgo(45);
+    const overdue = berlinSlotFromInstant(45);
 
     // Classic booking, start 45 min in the past → old rule, no push.
     setMode('off');
@@ -1107,10 +1158,19 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
         .spyOn(connection, 'createQueryRunner')
         .mockImplementation((...args: any[]) => {
           const qr = realCreate(...args);
+          const realStart = qr.startTransaction.bind(qr);
           const realRelease = qr.release.bind(qr);
+          // HAI-16 §D.16: record `release` only for the runner that started the write
+          // transaction, and only after its real release settled.
+          let startedWriteTx = false;
+          qr.startTransaction = async (...startArgs: any[]) => {
+            const result = await realStart(...startArgs);
+            startedWriteTx = true;
+            return result;
+          };
           qr.release = async () => {
-            events.push('release');
-            return realRelease();
+            await realRelease();
+            if (startedWriteTx) events.push('release');
           };
           return qr;
         });
@@ -1163,9 +1223,9 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
     const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna']);
     const booking = await directBooking({
       providerId: provider.id, clientId: clientUser.id, services: [services[0]],
-      scheduledDate: addDaysLocal(getBerlinToday(), 3), scheduledTime: '11:00', staffId: staff[0].id,
+      scheduledDate: WED(), scheduledTime: '11:00', staffId: staff[0].id,
     });
-    await setCreatedAt(booking.id, new Date(Date.now() - 25 * 60 * 60 * 1000));
+    await setExpiryClock(booking.id, new Date(Date.now() - 25 * 60 * 60 * 1000));
 
     // The job's candidate list is read while the booking is still PENDING.
     const stalePending = await ctx.dataSource.getRepository(Booking).findOneByOrFail({ id: booking.id });
@@ -1305,30 +1365,261 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
     expect(row.staffId).toBe(staff[0].id);
   }));
 
-  // 29 — Fix 3: the owner booking routes throttle per user.
-  it('29. HAI-15 fix 3: the owner booking routes throttle per user via UserThrottlerGuard', runTest(async () => {
+  // 29 — Fix 3 / §C.10: the owner complete route throttles per user (deterministic).
+  it('29. HAI-15 fix 3 / HAI-16 C10: the owner complete route allows 30 calls per user, the 31st is 429', runTest(async () => {
     setMode('on');
     const { token } = await salonWithTeam(['Anna']);
+    const unknownId = '00000000-0000-4000-8000-000000000000';
 
-    // Same user, a burst of distinct client IPs. The global IP-based ThrottlerGuard never
-    // sees more than one hit per IP, so any 429 must come from the per-user guard. The
-    // burst is sent concurrently so the hits land inside one @Throttle window (a
-    // sequential loop could never fill a single window). The target id is unknown so each
-    // request is cheap and the burst stays short.
-    const agent = request.agent(ctx.app.getHttpServer());
-    const responses = await Promise.all(
-      Array.from({ length: 60 }, (_, i) =>
-        agent
-          .post('/api/v1/providers/me/bookings/complete')
-          .set('Authorization', `Bearer ${token}`)
-          .set('X-Forwarded-For', `198.51.100.${i + 1}`)
-          .send({ bookingIds: ['00000000-0000-4000-8000-000000000000'] }),
-      ),
+    // Same user, 30 sequential calls inside one 60 s @Throttle window → all succeed.
+    const allowed: number[] = [];
+    for (let i = 0; i < 30; i++) {
+      const res = await bulkComplete(token, [unknownId]);
+      allowed.push(res.status);
+    }
+    // The 31st exceeds the route's limit.
+    const overflow = await bulkComplete(token, [unknownId]);
+
+    expect(allowed.every((s) => s === 200)).toBe(true);
+    expect(overflow.status).toBe(429);
+  }));
+
+  // ══════════════════ HAI-16 REVIEW FIXES (added in t25) ══════════════════
+
+  // 30 — §A.1/§A.2: reassign after a concurrent day move checks the new slot.
+  it('30. HAI-16 A1: reassign after a concurrent day move checks the new slot', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna', 'Nala']);
+    const d1 = WED();
+    const d2 = THU();
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: d1, scheduledTime: '11:00', staffId: staff[0].id,
+    });
+    // Nala (the target) is free on the old day but on absence on the new day.
+    await addAbsence(provider.id, staff[1].id, d2);
+
+    const spy = raceBeforeLock(async () => {
+      await ctx.dataSource.getRepository(Booking).update(booking.id, { scheduledDate: d2 });
+    });
+    try {
+      const res = await reassign(token, booking.id, { staffId: staff[1].id });
+      expect(res.status).toBe(409);
+      expect(res.body.errorCode).toBe('STAFF_NOT_AVAILABLE');
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await bookingRow(booking.id)).staffId).toBe(staff[0].id);
+  }));
+
+  // 31 — §A.3: accept without override keeps a person set by a concurrent reassignment.
+  it('31. HAI-16 A3: accept without staffId keeps a person assigned by a concurrent reassignment', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna', 'Nala']);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: WED(), scheduledTime: '11:00', staffId: staff[0].id,
+    });
+
+    const spy = raceBeforeLock(async () => {
+      await ctx.dataSource.getRepository(Booking).update(booking.id, { staffId: staff[1].id });
+    });
+    try {
+      await accept(token, booking.id).expect(200);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const row = await bookingRow(booking.id);
+    expect(row.status).toBe(BookingStatus.CONFIRMED);
+    expect(row.staffId).toBe(staff[1].id);
+  }));
+
+  // 32 — §A.1: reschedule after a concurrent reassignment checks the new person.
+  it('32. HAI-16 A1: reschedule after a concurrent reassignment checks the new person', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna', 'Nala']);
+    const date = WED();
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '11:00', staffId: staff[0].id,
+    });
+    // Nala (the newly assigned person) is busy at the new slot; Anna is free there.
+    await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '14:00', staffId: staff[1].id,
+    });
+
+    const spy = raceBeforeLock(async () => {
+      await ctx.dataSource.getRepository(Booking).update(booking.id, { staffId: staff[1].id });
+    });
+    try {
+      const res = await reschedule(clientToken, booking.id, {
+        scheduledDate: date, scheduledTime: '14:00',
+      });
+      expect(res.status).toBe(409);
+      expect(res.body.errorCode).toBe('STAFF_NOT_AVAILABLE');
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await bookingRow(booking.id)).scheduledTime.startsWith('11:00')).toBe(true);
+  }));
+
+  // 33 — §A.3: a second accept that loses the race must not push a second confirmation.
+  it('33. HAI-16 A3: a second accept that loses the race sends no second booking_confirmed push', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna', 'Nala']);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: WED(), scheduledTime: '11:00', staffId: staff[0].id,
+    });
+
+    const notifications = ctx.module.get(NotificationsService);
+    const sendSpy = jest.spyOn(notifications, 'sendToUser');
+    // The outer read of THIS request sees PENDING; a competing accept wins before the lock.
+    const spy = raceBeforeLock(async () => {
+      await ctx.dataSource.getRepository(Booking).update(booking.id, { status: BookingStatus.CONFIRMED });
+    });
+    let sentTypes: string[] = [];
+    try {
+      await accept(token, booking.id).expect(200);
+      sentTypes = sendSpy.mock.calls.map((c) => (c[0] as { type: string }).type);
+    } finally {
+      spy.mockRestore();
+      sendSpy.mockRestore();
+    }
+
+    expect(sentTypes.filter((t) => t === 'booking_confirmed')).toHaveLength(0);
+    expect((await bookingRow(booking.id)).status).toBe(BookingStatus.CONFIRMED);
+  }));
+
+  // 34 — §A.5: a 23505 on the staff slot index during reschedule is a 409, not a 500.
+  it('34. HAI-16 A5: a 23505 on the staff slot index during reschedule becomes 409 STAFF_NOT_AVAILABLE', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna', 'Nala']);
+    const date = WED();
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '11:00', staffId: staff[0].id,
+    });
+    // Anna already booked at 14:00 → the unique staff slot index rejects the move.
+    await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '14:00', staffId: staff[0].id,
+    });
+
+    const staffService = ctx.module.get(StaffService);
+    const freeSpy = jest
+      .spyOn(staffService, 'isStaffFreeForBooking')
+      .mockResolvedValue({ teamMode: true, eligible: true, free: true } as any);
+    try {
+      const res = await reschedule(clientToken, booking.id, {
+        scheduledDate: date, scheduledTime: '14:00',
+      });
+      expect(res.status).toBe(409);
+      expect(res.body.errorCode).toBe('STAFF_NOT_AVAILABLE');
+    } finally {
+      freeSpy.mockRestore();
+    }
+    expect((await bookingRow(booking.id)).scheduledTime.startsWith('11:00')).toBe(true);
+  }));
+
+  // 35 — §B.7: a reschedule restarts the team expiry clock.
+  it('35. HAI-16 B7: rescheduling a stale booking restarts the 24 h expiry clock', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna']);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: addDaysLocal(getBerlinToday(), 3), scheduledTime: '11:00',
+      status: BookingStatus.CONFIRMED, staffId: staff[0].id,
+    });
+    // Created three days ago: without a restart the request would be long expired.
+    await setExpiryClock(booking.id, new Date(Date.now() - 3 * 24 * 60 * 60 * 1000));
+
+    await reschedule(clientToken, booking.id, { scheduledDate: WED(), scheduledTime: '12:00' }).expect(200);
+    expect((await bookingRow(booking.id)).status).toBe(BookingStatus.PENDING);
+
+    const scheduler = ctx.module.get(AppointmentSchedulerService);
+    await scheduler.autoCancelOverduePendingAppointments();
+
+    const row = await bookingRow(booking.id);
+    expect(row.status).toBe(BookingStatus.PENDING);
+    expect(row.pendingSince).not.toBeNull();
+  }));
+
+  // 36 — §B.8: expiry first → accept gives 400, exactly one expired push.
+  it('36. HAI-16 B8: expiry before accept → accept 400, one expired push, stays CANCELLED', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna']);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: WED(), scheduledTime: '11:00', staffId: staff[0].id,
+    });
+    await setExpiryClock(booking.id, new Date(Date.now() - 25 * 60 * 60 * 1000));
+
+    const scheduler = ctx.module.get(AppointmentSchedulerService);
+    await scheduler.autoCancelOverduePendingAppointments();
+
+    const expired = (await clientNotifications(clientUser.id)).filter((n) => n.type === 'booking_expired');
+    expect(expired).toHaveLength(1);
+    expect((await bookingRow(booking.id)).status).toBe(BookingStatus.CANCELLED);
+
+    await accept(token, booking.id).expect(400);
+
+    expect((await bookingRow(booking.id)).status).toBe(BookingStatus.CANCELLED);
+    expect(
+      (await clientNotifications(clientUser.id)).filter((n) => n.type === 'booking_expired'),
+    ).toHaveLength(1);
+  }));
+
+  // 37 — §B.9: a team booking starting exactly at the current minute expires that run.
+  it('37. HAI-16 B9: a team booking starting at the current minute expires on that run', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser } = await salonWithTeam(['Anna']);
+    const now = new Date();
+    const minutes = getBerlinNowMinutes(now);
+    const hh = Math.floor(minutes / 60).toString().padStart(2, '0');
+    const mm = (minutes % 60).toString().padStart(2, '0');
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: getBerlinToday(now), scheduledTime: `${hh}:${mm}`, staffId: staff[0].id,
+    });
+
+    const scheduler = ctx.module.get(AppointmentSchedulerService);
+    await scheduler.autoCancelOverduePendingAppointments();
+
+    const row = await bookingRow(booking.id);
+    expect(row.status).toBe(BookingStatus.CANCELLED);
+    expect(row.cancellationReason).toContain('abgelaufen');
+  }));
+
+  // 38 — §C.11: cap 50 and de-duplicate.
+  it('38. HAI-16 C11: bulk complete caps ids at 50 and de-duplicates', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna']);
+    const date = WED();
+
+    const tooMany = Array.from(
+      { length: 51 },
+      (_, i) => `00000000-0000-4000-8000-${(i + 1).toString().padStart(12, '0')}`,
     );
-    const statuses = responses.map((r) => r.status);
+    await bulkComplete(token, tooMany).expect(400);
 
-    // Exceeding the route's limit (30) returns 429 for the overflow.
-    expect(statuses.filter((s) => s === 429).length).toBeGreaterThan(0);
-    expect(statuses.every((s) => s === 200 || s === 429)).toBe(true);
+    const b1 = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '11:00', status: BookingStatus.IN_PROGRESS, staffId: staff[0].id,
+    });
+    const res = await bulkComplete(token, [b1.id, b1.id, b1.id]).expect(200);
+    const results = res.body.results as Array<Record<string, unknown>>;
+    expect(results).toHaveLength(1);
+    expect(results[0].result).toBe('completed');
+  }));
+
+  // 39 — §C.12: a non-string entry is rejected by @IsUUID with 400, never a 500.
+  it('39. HAI-16 C12: a non-string bookingId is rejected with 400, not 500', runTest(async () => {
+    setMode('on');
+    const { token } = await salonWithTeam(['Anna']);
+    const valid = '00000000-0000-4000-8000-000000000000';
+    await bulkComplete(token, [valid, 5] as unknown as string[]).expect(400);
   }));
 });

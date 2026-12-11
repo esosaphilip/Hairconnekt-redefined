@@ -224,19 +224,72 @@ export class BookingsService {
     const manager =
       (this.dataSource as DataSource | undefined) ?? this.bookingRepo.manager.connection;
     const queryRunner = manager.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
+    // HAI-16 §A.6: connect/startTransaction are inside the try so a failure to open the
+    // transaction can never leak the runner; rollback only when it actually started.
+    let started = false;
     try {
+      await queryRunner.connect();
+      await queryRunner.startTransaction();
+      started = true;
       await this.acquireProviderDayXactLock(queryRunner.manager, providerId, scheduledDate);
       const result = await work(queryRunner.manager);
       await queryRunner.commitTransaction();
       return result;
     } catch (err) {
-      await queryRunner.rollbackTransaction();
+      if (started) {
+        try {
+          await queryRunner.rollbackTransaction();
+        } catch {
+          // The original error is the one that matters; a rollback failure must not hide it.
+        }
+      }
       throw err;
     } finally {
       await queryRunner.release();
     }
+  }
+
+  /**
+   * HAI-16 §A.1/§A.2: read the booking with a row lock (`SELECT … FOR UPDATE`) inside the
+   * provider-day lock and hand the FRESH row to `work`. Callers must use only this row
+   * (its `scheduledDate`, `scheduledTime`, `staffId`, `status`), never a value read before
+   * the lock.
+   *
+   * If the row's `scheduledDate` no longer matches `lockedDate` — a concurrent move — the
+   * lock is retried once on the row's current date. If it moved again the booking is 409
+   * `BOOKING_CHANGED`, so the caller reloads instead of writing a stale slot.
+   */
+  private async withLockedBooking<T>(
+    bookingId: string,
+    providerId: string,
+    lockedDate: string,
+    work: (row: Booking, manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    type Attempt = { done: true; value: T } | { done: false; date: string };
+
+    const runOnce = (date: string): Promise<Attempt> =>
+      this.runWithProviderDayLock(providerId, date, async (manager): Promise<Attempt> => {
+        const row = await manager.getRepository(Booking).findOne({
+          where: { id: bookingId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!row) throw new NotFoundException('Booking not found');
+        if (row.scheduledDate !== date) {
+          return { done: false, date: row.scheduledDate };
+        }
+        return { done: true, value: await work(row, manager) };
+      });
+
+    const first = await runOnce(lockedDate);
+    if (first.done) return first.value;
+
+    const second = await runOnce(first.date);
+    if (second.done) return second.value;
+
+    throw new ConflictException({
+      message: 'Der Termin wurde gerade geändert. Bitte neu laden.',
+      errorCode: 'BOOKING_CHANGED',
+    });
   }
 
   /**
@@ -733,6 +786,8 @@ export class BookingsService {
           notificationsError: null,
           staffId: staffResolution.staffId,
           requestedStaffId: staffResolution.requestedStaffId,
+          // HAI-16 §B.7: start the team request-expiry clock.
+          pendingSince: new Date(),
           ...(addressSnapshot || {}),
         });
 
@@ -832,6 +887,8 @@ export class BookingsService {
           notificationsError: null,
           staffId: staffResolution.staffId,
           requestedStaffId: staffResolution.requestedStaffId,
+          // HAI-16 §B.7: start the team request-expiry clock.
+          pendingSince: new Date(),
           ...(addressSnapshot || {}),
         });
 
@@ -1030,20 +1087,30 @@ export class BookingsService {
 
     let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
 
-    // Spec 1.0.7 §3.3 / HAI-14: the same provider-day lock as create, on either write
-    // path, so a team reschedule keeps the assigned person free at the new slot.
+    // Spec 1.0.7 §3.3 / HAI-14 / HAI-16 §A.1: the same provider-day lock as create, on
+    // either write path. The booking is re-read FOR UPDATE inside the lock; the status
+    // and the assigned person used below come from that fresh row, never from the read
+    // above. A concurrent day move retries once on the row's new date (§A.2).
+    let rescheduleStaffId: string | null = initialBooking.staffId;
+
     try {
-      await this.runWithProviderDayLock(
+      await this.withLockedBooking(
+        id,
         initialBooking.providerId,
         dto.scheduledDate,
-        async (manager) => {
+        async (booking, manager) => {
+          if (!allowedStatuses.includes(booking.status)) {
+            throw new BadRequestException('Dieser Termin kann nicht verschoben werden.');
+          }
+          rescheduleStaffId = booking.staffId;
+
           const repo = manager.getRepository(Booking);
 
           await this.applyRescheduleConflictCheck(
             manager,
             repo,
             initialBooking.providerId,
-            initialBooking.staffId,
+            booking.staffId,
             dto.scheduledDate,
             dto.scheduledTime,
             serviceIds,
@@ -1054,12 +1121,11 @@ export class BookingsService {
             id,
           );
 
-          const booking = await repo.findOne({ where: { id } });
-          if (!booking) throw new NotFoundException('Buchung nicht gefunden.');
-
           booking.scheduledDate = dto.scheduledDate;
           booking.scheduledTime = dto.scheduledTime;
           booking.status = BookingStatus.PENDING;
+          // HAI-16 §B.7: becoming PENDING again restarts the team request-expiry clock.
+          booking.pendingSince = new Date();
 
           if (dto.reason) {
             booking.clientNotes = booking.clientNotes
@@ -1078,6 +1144,25 @@ export class BookingsService {
           dto.scheduledTime,
           serviceIds,
           err.staffId,
+        );
+      }
+      if (this.isSlotUniqueViolation(err)) {
+        // §A.5: staff writes answer STAFF_NOT_AVAILABLE, classic writes SLOT_TAKEN.
+        if (rescheduleStaffId) {
+          throw await this.staffNotAvailableError(
+            initialBooking.providerId,
+            dto.scheduledDate,
+            dto.scheduledTime,
+            serviceIds,
+            rescheduleStaffId,
+          );
+        }
+        throw await this.slotConflictError(
+          initialBooking.providerId,
+          dto.scheduledDate,
+          dto.scheduledTime,
+          serviceIds,
+          initialBooking.requestedStaffId ?? null,
         );
       }
       throw err;
@@ -1307,31 +1392,37 @@ export class BookingsService {
     }
 
     const providerId = preCheck.providerId;
-    const scheduledDate = preCheck.scheduledDate;
-    const scheduledTime = preCheck.scheduledTime;
     const serviceIds = (preCheck.services ?? []).map((s) => s.id);
     const bufferMin = preCheck.provider?.bufferMinutes ?? 0;
     const serviceDurationMin = this.sumServiceDurationMin(preCheck.services ?? []);
     const requestedStaffId = dto?.staffId ? dto.staffId.toLowerCase() : null;
-    const assignedStaffId = preCheck.staffId;
+    // HAI-16 §A.1: only used for the error body when no fresh row was read.
+    let errorDate = preCheck.scheduledDate;
+    let errorTime = preCheck.scheduledTime;
+    let didConfirm = false;
 
     try {
-      await this.runWithProviderDayLock(providerId, scheduledDate, async (manager) => {
-        const repo = manager.getRepository(Booking);
-        const booking = await repo.findOne({ where: { id } });
-        if (!booking) throw new NotFoundException('Booking not found');
+      // HAI-16 §A.1: read the booking FOR UPDATE inside the provider-day lock; every
+      // check below uses that fresh row, never the pre-lock `preCheck`.
+      await this.withLockedBooking(id, providerId, preCheck.scheduledDate, async (row, manager) => {
+        errorDate = row.scheduledDate;
+        errorTime = row.scheduledTime;
 
-        if (booking.status === BookingStatus.CONFIRMED) return;
-        if (booking.status !== BookingStatus.PENDING) {
+        // §A.3: a concurrent accept already confirmed it — return without a second push.
+        if (row.status === BookingStatus.CONFIRMED) return;
+        if (row.status !== BookingStatus.PENDING) {
           throw new BadRequestException('Nur ausstehende Buchungen können bestätigt werden.');
         }
 
+        // §A.3: the default assignee is the FRESH row's person, so an accept without an
+        // override never undoes a reassignment that landed before the lock.
+        const assignedStaffId = row.staffId;
         // `undefined` means "leave the stored person untouched" (classic providers).
         let resolvedStaffId: string | null | undefined = undefined;
 
         if (requestedStaffId) {
           const check = await this.staffService.isStaffFreeForBooking(
-            providerId, scheduledDate, scheduledTime, serviceIds,
+            providerId, row.scheduledDate, row.scheduledTime, serviceIds,
             serviceDurationMin, bufferMin, requestedStaffId, id, manager,
           );
           if (check.teamMode) {
@@ -1345,7 +1436,7 @@ export class BookingsService {
           }
         } else if (assignedStaffId) {
           const check = await this.staffService.isStaffFreeForBooking(
-            providerId, scheduledDate, scheduledTime, serviceIds,
+            providerId, row.scheduledDate, row.scheduledTime, serviceIds,
             serviceDurationMin, bufferMin, assignedStaffId, id, manager,
           );
           if (check.teamMode) {
@@ -1353,7 +1444,7 @@ export class BookingsService {
               resolvedStaffId = assignedStaffId;
             } else {
               const pick = await this.staffService.pickFreeStaffForBooking(
-                providerId, scheduledDate, scheduledTime, serviceIds,
+                providerId, row.scheduledDate, row.scheduledTime, serviceIds,
                 serviceDurationMin, bufferMin, id, manager,
               );
               if (!pick.staffId) throw new NoStaffAvailableException();
@@ -1364,20 +1455,21 @@ export class BookingsService {
           // Legacy booking (no person yet): auto-pick when a team is available, but a
           // legacy booking that finds nobody stays NULL and is still confirmed.
           const pick = await this.staffService.pickFreeStaffForBooking(
-            providerId, scheduledDate, scheduledTime, serviceIds,
+            providerId, row.scheduledDate, row.scheduledTime, serviceIds,
             serviceDurationMin, bufferMin, id, manager,
           );
           if (pick.teamMode) resolvedStaffId = pick.staffId ?? null;
         }
 
-        if (resolvedStaffId !== undefined) booking.staffId = resolvedStaffId;
-        booking.status = BookingStatus.CONFIRMED;
-        await repo.save(booking);
+        if (resolvedStaffId !== undefined) row.staffId = resolvedStaffId;
+        row.status = BookingStatus.CONFIRMED;
+        await manager.getRepository(Booking).save(row);
+        didConfirm = true;
       });
     } catch (e) {
       if (e instanceof StaffNotAvailableException) {
         throw await this.staffNotAvailableError(
-          providerId, scheduledDate, scheduledTime, serviceIds, e.staffId,
+          providerId, errorDate, errorTime, serviceIds, e.staffId,
         );
       }
       if (e instanceof NoStaffAvailableException) {
@@ -1386,7 +1478,22 @@ export class BookingsService {
           errorCode: 'NO_STAFF_AVAILABLE',
         });
       }
+      if (this.isSlotUniqueViolation(e)) {
+        // §A.5: the DB rejected the slot the engine thought was free — 409, never a 500.
+        throw await this.staffNotAvailableError(
+          providerId,
+          errorDate,
+          errorTime,
+          serviceIds,
+          requestedStaffId ?? preCheck.staffId ?? '',
+        );
+      }
       throw e;
+    }
+
+    // §A.3: never push a second confirmation when this call did not transition the row.
+    if (!didConfirm) {
+      return this.findOne(id, user);
     }
 
     let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
@@ -1598,17 +1705,20 @@ export class BookingsService {
     const newStaffId = dto.staffId.toLowerCase();
     const newStaffName = await this.staffService.getStaffDisplayName(newStaffId);
 
-    // HAI-15 Fix 4: re-read the booking INSIDE the lock and check the status there — a
-    // concurrent cancel could land between the read above and the lock. If the booking
-    // already belongs to the requested person there is nothing to do: no write, no push.
+    // HAI-16 §A.1/§A.4: every check uses the fresh locked row and the push decision uses
+    // the LOCKED row's status; nothing is pushed when the person did not change.
     let changed = false;
+    let pushStatus: BookingStatus = booking.status;
+    let pushRequestedStaffId: string | null = booking.requestedStaffId;
+    let errorDate = booking.scheduledDate;
+    let errorTime = booking.scheduledTime;
 
     try {
-      await this.runWithProviderDayLock(booking.providerId, booking.scheduledDate, async (manager) => {
-        const repo = manager.getRepository(Booking);
-
-        const row = await repo.findOne({ where: { id } });
-        if (!row) throw new NotFoundException('Booking not found');
+      await this.withLockedBooking(id, booking.providerId, booking.scheduledDate, async (row, manager) => {
+        errorDate = row.scheduledDate;
+        errorTime = row.scheduledTime;
+        pushStatus = row.status;
+        pushRequestedStaffId = row.requestedStaffId;
 
         if (
           row.status !== BookingStatus.PENDING &&
@@ -1623,8 +1733,8 @@ export class BookingsService {
 
         const check = await this.staffService.isStaffFreeForBooking(
           booking.providerId,
-          booking.scheduledDate,
-          booking.scheduledTime,
+          row.scheduledDate,
+          row.scheduledTime,
           serviceIds,
           serviceDurationMin,
           bufferMin,
@@ -1640,27 +1750,34 @@ export class BookingsService {
         if (!check.free) throw new StaffNotAvailableException(newStaffId);
 
         row.staffId = newStaffId;
-        await repo.save(row);
+        await manager.getRepository(Booking).save(row);
         changed = true;
       });
     } catch (err) {
       if (err instanceof StaffNotAvailableException) {
         throw await this.staffNotAvailableError(
           booking.providerId,
-          booking.scheduledDate,
-          booking.scheduledTime,
+          errorDate,
+          errorTime,
           serviceIds,
           err.staffId,
+        );
+      }
+      if (this.isSlotUniqueViolation(err)) {
+        // §A.5: the DB rejected the staff slot — 409 STAFF_NOT_AVAILABLE, never a 500.
+        throw await this.staffNotAvailableError(
+          booking.providerId, errorDate, errorTime, serviceIds, newStaffId,
         );
       }
       throw err;
     }
 
     // Rule 3 push (spec 1.0.7 §2): only when the client cares — confirmed, or the client
-    // had chosen a person themselves. HAI-15 Fix 4: never push when nothing changed.
+    // had chosen a person themselves. HAI-15 Fix 4 / HAI-16 §A.4: the LOCKED row's status
+    // decides, and nothing is pushed when the person did not change.
     const shouldPush =
       changed &&
-      (booking.status === BookingStatus.CONFIRMED || booking.requestedStaffId != null);
+      (pushStatus === BookingStatus.CONFIRMED || pushRequestedStaffId != null);
     if (shouldPush && newStaffName) {
       try {
         await this.notificationsService.sendToUser({
@@ -1704,7 +1821,8 @@ export class BookingsService {
       | { bookingId: string; error: 'NOT_FOUND' | 'INVALID_STATUS' | 'ERROR' }
     > = [];
 
-    for (const bookingId of dto.bookingIds) {
+    // HAI-16 §C.11: process each id exactly once even when the caller repeats it.
+    for (const bookingId of [...new Set(dto.bookingIds)]) {
       try {
         await this.completeBooking(bookingId, user);
         results.push({ bookingId, result: 'completed' });

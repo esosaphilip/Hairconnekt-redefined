@@ -86,6 +86,14 @@ export class Booking {
   @JoinColumn({ name: 'requestedStaffId' })
   requestedStaff: Staff | null;
 
+  /**
+   * HAI-16 §B.7: when the booking last entered PENDING. The team request-expiry clock is
+   * `coalesce(pendingSince, createdAt) + 24 h`, so a reschedule restarts it. NULL on every
+   * pre-existing row and on classic bookings (the scheduler falls back to `createdAt`).
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  pendingSince: Date | null;
+
   @Column({ type: 'varchar', nullable: true, length: 500 })
   clientNotes: string;
 

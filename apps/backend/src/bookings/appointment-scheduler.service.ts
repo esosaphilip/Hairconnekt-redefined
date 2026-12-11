@@ -87,9 +87,13 @@ export class AppointmentSchedulerService {
       });
       if (pending.length === 0) return;
 
+      // HAI-16 §B.9: `scheduledTime` is a Postgres `time` and comes back as `HH:MM:SS`;
+      // normalise it to `HH:MM` before the string comparison (`'14:05:00' <= '14:05'` is
+      // lexicographically false, so an un-normalised start would never be "passed").
+      const toHhMm = (t: string | null) => (t ?? '').slice(0, 5);
       const startPassed = (booking: Booking, date: string, time: string) =>
         booking.scheduledDate < date ||
-        (booking.scheduledDate === date && booking.scheduledTime <= time);
+        (booking.scheduledDate === date && toHhMm(booking.scheduledTime) <= time);
 
       // Resolve team mode once per provider (spec 1.0.7 §0.1).
       const teamByProvider = new Map<string, boolean>();
@@ -107,9 +111,11 @@ export class AppointmentSchedulerService {
         let reason: string;
 
         if (isTeam) {
-          const createdMs = new Date(booking.createdAt).getTime();
+          // HAI-16 §B.7: the expiry clock starts when the booking last became PENDING
+          // (a reschedule restarts it) and falls back to `createdAt` for older rows.
+          const clockMs = new Date(booking.pendingSince ?? booking.createdAt).getTime();
           const expired =
-            nowMs >= createdMs + TEAM_REQUEST_EXPIRY_MS ||
+            nowMs >= clockMs + TEAM_REQUEST_EXPIRY_MS ||
             startPassed(booking, todayDate, currentTime);
           if (!expired) continue;
           reason = 'Automatisch storniert: Terminanfrage abgelaufen';
