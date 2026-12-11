@@ -2,7 +2,8 @@ import {
   Injectable, ForbiddenException, NotFoundException, BadRequestException, ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, Between, MoreThanOrEqual, EntityManager } from 'typeorm';
+import { isUUID } from 'class-validator';
+import { Repository, In, Between, MoreThanOrEqual, IsNull, EntityManager } from 'typeorm';
 import { Provider } from '../entities/provider.entity';
 import { Service } from '../entities/service.entity';
 import { Staff } from '../entities/staff.entity';
@@ -12,8 +13,9 @@ import { Booking, BookingStatus } from '../entities/booking.entity';
 import { AvailabilitySchedule } from '../entities/availability-schedule.entity';
 import { User } from '../entities/user.entity';
 import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
-import { getBerlinToday } from '../common/utils/berlin-time.util';
+import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
 import { TEAM_PROVIDER_TYPES, staffHoursLockKey } from './staff-constants';
+import { PublicTeamMember, isPublicProviderStatus } from './public-provider';
 import { CreateStaffDto, UpdateStaffDto, CreateStaffAbsenceDto, StaffScheduleDayDto } from './dto/staff.dto';
 
 interface DayHours {
@@ -38,6 +40,55 @@ interface StaffRepos {
   timeBlock: Repository<TimeBlock>;
   booking: Repository<Booking>;
   availability: Repository<AvailabilitySchedule>;
+}
+
+/** One team member's availability state for a single day (spec 1.0.7 §2 rule 8). */
+interface TeamPersonState {
+  id: string;
+  isOwner: boolean;
+  isBookable: boolean;
+  sortOrder: number;
+  createdAt: Date;
+  serviceIds: Set<string>;
+  /** Effective window for the day = intersection of the person hours and the salon hours. */
+  openMin: number | null;
+  closeMin: number | null;
+  blockedAllDay: boolean;
+  /** Ranges the person is not free in, in minutes from midnight. */
+  occupied: Array<{ start: number; end: number }>;
+  bookedCount: number;
+  bookedMinutes: number;
+}
+
+/** Everything the engine needs for one provider + one day. */
+interface TeamDayContext {
+  salonOpen: boolean;
+  bufferMin: number;
+  requestDurationMin: number;
+  people: TeamPersonState[];
+}
+
+/** A slot as returned by the public endpoint. */
+export interface TeamSlot {
+  time: string;
+  startTime: string;
+  available: boolean;
+  isAvailable: boolean;
+}
+
+/** A staff member's current (or next, within 30 days) absence (spec 1.0.7 §3.4, Fix 6). */
+export interface StaffAbsenceInfo {
+  startDate: string;
+  endDate: string;
+}
+
+/** A public team member row (spec 1.0.7 §2 rule 8 / §3.4). */
+export interface PublicStaffListItem {
+  id: string;
+  displayName: string;
+  avatarUrl: string | null;
+  workingDaysLabel: string;
+  absence: StaffAbsenceInfo | null;
 }
 
 @Injectable()
@@ -720,5 +771,571 @@ export class StaffService {
   async hasNonDeletedStaff(providerId: string): Promise<boolean> {
     const count = await this.staffRepo.count({ where: { providerId } });
     return count > 0;
+  }
+
+  // ── availability engine (spec 1.0.7 §1.4 / §2 rule 8) ─────────────────────
+  // One engine shared by the public slot endpoint (ProvidersService) and booking
+  // create (BookingsService): pure grid/overlap maths plus a single day loader,
+  // so both agree on who is free when.
+
+  /** Team mode = feature switch on for this provider AND salon/barber AND ≥1 staff row. */
+  async isTeamModeProvider(provider: Provider, repos?: StaffRepos): Promise<boolean> {
+    if (!isTeamFeatureEnabled(provider.id)) return false;
+    if (!TEAM_PROVIDER_TYPES.includes(provider.providerType)) return false;
+    const repo = repos ? repos.staff : this.staffRepo;
+    const count = await repo.count({ where: { providerId: provider.id } });
+    return count > 0;
+  }
+
+  /** Splits + validates the `serviceIds` query param (comma-separated UUIDs). */
+  parseServiceIdsParam(value?: string | null): string[] | undefined {
+    if (value === undefined || value === null || value === '') return undefined;
+    const parts = value
+      .split(',')
+      .map((p) => p.trim())
+      .filter((p) => p !== '');
+    if (parts.length === 0) return undefined;
+    for (const part of parts) {
+      if (!isUUID(part)) {
+        throw new BadRequestException('serviceIds muss gültige UUIDs enthalten.');
+      }
+    }
+    return parts;
+  }
+
+  /** Validates the optional `staffId` query param; unknown/blank → undefined. */
+  parseStaffIdParam(value?: string | null): string | undefined {
+    if (value === undefined || value === null || value === '') return undefined;
+    if (!isUUID(value)) {
+      throw new BadRequestException('staffId muss eine gültige UUID sein.');
+    }
+    return value;
+  }
+
+  private addDays(dateStr: string, days: number): string {
+    const d = new Date(`${dateStr}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().slice(0, 10);
+  }
+
+  private sumBookingDuration(booking: Booking): number {
+    const total = (booking.services ?? []).reduce(
+      (sum, s) => sum + (Number(s.durationMin) || 0),
+      0,
+    );
+    return Math.max(total, 30);
+  }
+
+  /**
+   * Loads every team member + their hours, blocks and active bookings for one day.
+   * `staffId`-less bookings are attributed to the owner entry if the provider has
+   * one (spec: the owner is the default person), otherwise to every candidate.
+   */
+  private async loadTeamDayContext(
+    provider: Provider,
+    dateStr: string,
+    serviceIds: string[] | undefined,
+    repos: StaffRepos,
+  ): Promise<TeamDayContext> {
+    const dayOfWeek = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
+    const bufferMin = provider.bufferMinutes ?? 0;
+
+    let requestDurationMin = 30;
+    if (serviceIds && serviceIds.length) {
+      const services = await repos.service.find({
+        where: { id: In(serviceIds), providerId: provider.id },
+      });
+      requestDurationMin = Math.max(
+        services.reduce((sum, s) => sum + (Number(s.durationMin) || 0), 0),
+        30,
+      );
+    }
+
+    const salonRow = await repos.availability.findOne({
+      where: { providerId: provider.id, dayOfWeek },
+    });
+    const salonOpenMin = this.toMinutes(salonRow?.openTime ?? null);
+    const salonCloseMin = this.toMinutes(salonRow?.closeTime ?? null);
+    const salonOpen =
+      !!salonRow?.isOpen && salonOpenMin !== null && salonCloseMin !== null;
+
+    const staffList = await repos.staff.find({
+      where: { providerId: provider.id },
+      relations: ['services'],
+    });
+    const staffIds = staffList.map((s) => s.id);
+
+    const scheduleRows = staffIds.length
+      ? await repos.staffSchedule.find({ where: { staffId: In(staffIds), dayOfWeek } })
+      : [];
+    const scheduleByStaff = new Map<string, StaffSchedule>();
+    for (const row of scheduleRows) scheduleByStaff.set(row.staffId, row);
+
+    const blocks = await repos.timeBlock
+      .createQueryBuilder('block')
+      .where('block.providerId = :providerId', { providerId: provider.id })
+      .andWhere('block.startDate <= :date', { date: dateStr })
+      .andWhere('block.endDate >= :date', { date: dateStr })
+      .getMany();
+    const providerBlocks = blocks.filter((b) => b.staffId == null);
+    const providerWideAllDay = providerBlocks.some((b) => b.isAllDay);
+    const blocksByStaff = new Map<string, TimeBlock[]>();
+    for (const block of blocks) {
+      if (block.staffId == null) continue;
+      const arr = blocksByStaff.get(block.staffId) ?? [];
+      arr.push(block);
+      blocksByStaff.set(block.staffId, arr);
+    }
+
+    const activeStatuses = [
+      BookingStatus.PENDING,
+      BookingStatus.CONFIRMED,
+      BookingStatus.IN_PROGRESS,
+    ];
+    const bookings = await repos.booking
+      .createQueryBuilder('booking')
+      .leftJoinAndSelect('booking.services', 'service')
+      .select([
+        'booking.id',
+        'booking.status',
+        'booking.scheduledTime',
+        'booking.staffId',
+        'service.durationMin',
+      ])
+      .where('booking.providerId = :providerId', { providerId: provider.id })
+      .andWhere('booking.scheduledDate = :date', { date: dateStr })
+      .andWhere('booking.status IN (:...statuses)', { statuses: activeStatuses })
+      .getMany();
+
+    const ownerId = staffList.find((s) => s.isOwner)?.id ?? null;
+
+    const people: TeamPersonState[] = staffList.map((staff) => {
+      const schedule = scheduleByStaff.get(staff.id);
+      const personOpen = schedule?.isOpen ? this.toMinutes(schedule.openTime) : null;
+      const personClose = schedule?.isOpen ? this.toMinutes(schedule.closeTime) : null;
+
+      let openMin: number | null = null;
+      let closeMin: number | null = null;
+      if (salonOpen && personOpen !== null && personClose !== null) {
+        const o = Math.max(personOpen, salonOpenMin ?? 0);
+        const c = Math.min(personClose, salonCloseMin ?? 0);
+        if (o < c) {
+          openMin = o;
+          closeMin = c;
+        }
+      }
+
+      const ownBlocks = blocksByStaff.get(staff.id) ?? [];
+      const blockedAllDay = providerWideAllDay || ownBlocks.some((b) => b.isAllDay);
+
+      const occupied: Array<{ start: number; end: number }> = [];
+      for (const block of providerBlocks) {
+        if (!block.isAllDay && block.startTime && block.endTime) {
+          occupied.push({
+            start: this.toMinutes(block.startTime) as number,
+            end: this.toMinutes(block.endTime) as number,
+          });
+        }
+      }
+      for (const block of ownBlocks) {
+        if (!block.isAllDay && block.startTime && block.endTime) {
+          occupied.push({
+            start: this.toMinutes(block.startTime) as number,
+            end: this.toMinutes(block.endTime) as number,
+          });
+        }
+      }
+
+      let bookedCount = 0;
+      let bookedMinutes = 0;
+      for (const booking of bookings) {
+        if (!booking.scheduledTime) continue;
+        const applies =
+          booking.staffId === staff.id ||
+          (booking.staffId == null && (ownerId === null || ownerId === staff.id));
+        if (!applies) continue;
+
+        const start = this.toMinutes(booking.scheduledTime) as number;
+        const duration = this.sumBookingDuration(booking);
+        occupied.push({ start, end: start + duration + bufferMin });
+        if (
+          booking.status === BookingStatus.PENDING ||
+          booking.status === BookingStatus.CONFIRMED
+        ) {
+          bookedCount += 1;
+          bookedMinutes += duration;
+        }
+      }
+
+      return {
+        id: staff.id,
+        isOwner: staff.isOwner,
+        isBookable: staff.isBookable,
+        sortOrder: staff.sortOrder,
+        createdAt: staff.createdAt,
+        serviceIds: new Set((staff.services ?? []).map((s) => s.id)),
+        openMin,
+        closeMin,
+        blockedAllDay,
+        occupied,
+        bookedCount,
+        bookedMinutes,
+      };
+    });
+
+    return { salonOpen, bufferMin, requestDurationMin, people };
+  }
+
+  private selectCandidates(
+    people: TeamPersonState[],
+    serviceIds: string[] | undefined,
+    staffId: string | undefined,
+  ): TeamPersonState[] {
+    if (staffId) {
+      const person = people.find((p) => p.id === staffId);
+      return person ? [person] : [];
+    }
+    if (serviceIds && serviceIds.length) {
+      return people.filter(
+        (p) => p.isBookable && serviceIds.every((id) => p.serviceIds.has(id)),
+      );
+    }
+    return people.filter((p) => p.isBookable);
+  }
+
+  /** The 30-min grid inside a person's effective window; empty when the person is closed/off. */
+  private personGrid(person: TeamPersonState): number[] {
+    if (person.openMin === null || person.closeMin === null || person.blockedAllDay) return [];
+    const out: number[] = [];
+    for (let m = person.openMin; m < person.closeMin; m += 30) out.push(m);
+    return out;
+  }
+
+  /**
+   * True when the person can start a `durationMin` appointment at minute `m`.
+   * Fix 3 (HAI-11): the new appointment occupies `[m, m + durationMin + bufferMin)` —
+   * its own buffer counts, exactly like the classic provider-wide conflict check.
+   */
+  private personFreeAt(
+    person: TeamPersonState,
+    m: number,
+    durationMin: number,
+    bufferMin: number,
+  ): boolean {
+    if (person.openMin === null || person.closeMin === null) return false;
+    if (person.blockedAllDay) return false;
+    if (m + durationMin + bufferMin > person.closeMin) return false;
+    return !person.occupied.some((range) =>
+      this.intervalsOverlap(m, m + durationMin + bufferMin, range.start, range.end),
+    );
+  }
+
+  private intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+    return aStart < bEnd && bStart < aEnd;
+  }
+
+  private async computeTeamDay(
+    provider: Provider,
+    dateStr: string,
+    opts: { serviceIds?: string[]; staffId?: string },
+    isToday: boolean,
+    nowMinutes: number,
+    repos: StaffRepos,
+  ): Promise<{ slots: TeamSlot[]; availableMinutes: number[] }> {
+    const ctx = await this.loadTeamDayContext(provider, dateStr, opts.serviceIds, repos);
+    const candidates = this.selectCandidates(ctx.people, opts.serviceIds, opts.staffId);
+
+    const gridMinutes = new Set<number>();
+    for (const person of candidates) {
+      for (const m of this.personGrid(person)) gridMinutes.add(m);
+    }
+    const sorted = Array.from(gridMinutes).sort((a, b) => a - b);
+
+    const availableMinutes: number[] = [];
+    const slots: TeamSlot[] = sorted.map((m) => {
+      const available =
+        !(isToday && m < nowMinutes) &&
+        candidates.some((p) => this.personFreeAt(p, m, ctx.requestDurationMin, ctx.bufferMin));
+      if (available) availableMinutes.push(m);
+      const time = this.minutesToTime(m);
+      return { time, startTime: time, available, isAvailable: available };
+    });
+
+    return { slots, availableMinutes };
+  }
+
+  /**
+   * Public slot list for a team-mode provider: the union over candidates (or one
+   * person when `staffId` is given). Adds `nextAvailableDate` when the requested
+   * day has no free start and a later day does.
+   */
+  async getTeamSlots(
+    provider: Provider,
+    dateStr: string,
+    opts: { serviceIds?: string[]; staffId?: string },
+  ): Promise<{ slots: TeamSlot[]; nextAvailableDate?: string }> {
+    const repos = this.reposFor();
+    const todayBerlin = getBerlinToday();
+    const isToday = dateStr === todayBerlin;
+    const nowMinutes = isToday ? getBerlinNowMinutes() : -1;
+
+    const day = await this.computeTeamDay(provider, dateStr, opts, isToday, nowMinutes, repos);
+    if (day.availableMinutes.length > 0) {
+      return { slots: day.slots };
+    }
+
+    // Fix 4 (HAI-11): search a 30-day horizon (was 14) for the next day with a free start.
+    for (let i = 1; i <= 30; i++) {
+      const next = this.addDays(dateStr, i);
+      const future = await this.computeTeamDay(provider, next, opts, false, -1, repos);
+      if (future.availableMinutes.length > 0) {
+        return { slots: day.slots, nextAvailableDate: next };
+      }
+    }
+
+    return { slots: day.slots };
+  }
+
+  /**
+   * Next free starts used for the 409 `alternatives`: free starts after the requested
+   * time on the same day first, then the following days, until three are found or a
+   * 14-day horizon is searched (Fix 5, HAI-11). `opts` keeps the same person when a
+   * `staffId` was given, or any candidate for "Keine Präferenz".
+   */
+  private async buildAlternatives(
+    provider: Provider,
+    dateStr: string,
+    opts: { serviceIds?: string[]; staffId?: string },
+    afterMinute: number,
+    repos: StaffRepos,
+  ): Promise<Array<{ date: string; time: string }>> {
+    const out: Array<{ date: string; time: string }> = [];
+
+    const day = await this.computeTeamDay(provider, dateStr, opts, false, -1, repos);
+    for (const m of day.availableMinutes) {
+      if (m <= afterMinute) continue;
+      out.push({ date: dateStr, time: this.minutesToTime(m) });
+      if (out.length >= 3) return out;
+    }
+
+    for (let i = 1; i <= 14; i++) {
+      const next = this.addDays(dateStr, i);
+      const future = await this.computeTeamDay(provider, next, opts, false, -1, repos);
+      for (const m of future.availableMinutes) {
+        out.push({ date: next, time: this.minutesToTime(m) });
+        if (out.length >= 3) return out;
+      }
+    }
+
+    return out;
+  }
+
+  /**
+   * Booking-create side of the engine. Runs inside the caller's provider-day lock.
+   * Classic providers return `teamMode:false` (the caller keeps its own conflict check).
+   * Team providers get a validated explicit person or an auto-picked one (fewest
+   * bookings → fewest booked minutes → owner last → sortOrder → createdAt), or a
+   * 409 `SLOT_TAKEN` with up to three `alternatives`.
+   */
+  async resolveStaffForBooking(
+    manager: EntityManager,
+    providerId: string,
+    scheduledDate: string,
+    scheduledTime: string,
+    serviceIds: string[],
+    requestDurationMin: number,
+    bufferMin: number,
+    requestedStaffId: string | null,
+  ): Promise<{ teamMode: boolean; staffId: string | null; requestedStaffId: string | null }> {
+    const repos = this.reposFor(manager);
+    const provider = await manager.getRepository(Provider).findOne({ where: { id: providerId } });
+    if (!provider || !(await this.isTeamModeProvider(provider, repos))) {
+      return { teamMode: false, staffId: null, requestedStaffId: null };
+    }
+
+    const startMinutes = this.toMinutes(scheduledTime) as number;
+    const ctx = await this.loadTeamDayContext(provider, scheduledDate, serviceIds, repos);
+    const requested = requestedStaffId && requestedStaffId.trim() !== '' ? requestedStaffId : null;
+
+    if (requested) {
+      const person = ctx.people.find((p) => p.id === requested);
+      const valid =
+        !!person &&
+        person.isBookable &&
+        serviceIds.every((id) => person.serviceIds.has(id));
+      if (!valid) {
+        throw new BadRequestException('Dieses Teammitglied ist für diesen Termin nicht verfügbar.');
+      }
+      if (!this.personFreeAt(person, startMinutes, requestDurationMin, bufferMin)) {
+        throw new ConflictException({
+          message:
+            'Dieser Zeitslot überschneidet sich mit einer bestehenden Buchung. Bitte wähle eine andere Zeit.',
+          errorCode: 'SLOT_TAKEN',
+          alternatives: await this.buildAlternatives(
+            provider,
+            scheduledDate,
+            { serviceIds, staffId: requested },
+            startMinutes,
+            repos,
+          ),
+        });
+      }
+      return { teamMode: true, staffId: requested, requestedStaffId: requested };
+    }
+
+    const candidates = ctx.people
+      .filter(
+        (p) => p.isBookable && serviceIds.every((id) => p.serviceIds.has(id)),
+      )
+      .filter((p) => this.personFreeAt(p, startMinutes, requestDurationMin, bufferMin));
+    candidates.sort(
+      (a, b) =>
+        a.bookedCount - b.bookedCount ||
+        a.bookedMinutes - b.bookedMinutes ||
+        Number(a.isOwner) - Number(b.isOwner) ||
+        a.sortOrder - b.sortOrder ||
+        a.createdAt.getTime() - b.createdAt.getTime(),
+    );
+
+    if (candidates.length === 0) {
+      throw new ConflictException({
+        message:
+          'Dieser Zeitslot überschneidet sich mit einer bestehenden Buchung. Bitte wähle eine andere Zeit.',
+        errorCode: 'SLOT_TAKEN',
+        alternatives: await this.buildAlternatives(
+          provider,
+          scheduledDate,
+          { serviceIds },
+          startMinutes,
+          repos,
+        ),
+      });
+    }
+
+    return { teamMode: true, staffId: candidates[0].id, requestedStaffId: null };
+  }
+
+  private workingDaysLabel(days: number[]): string {
+    const names = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+    return Array.from(new Set(days))
+      .sort((a, b) => a - b)
+      .map((d) => names[d])
+      .filter((n) => !!n)
+      .join(', ');
+  }
+
+  /**
+   * Fix 6 (HAI-11): the person's current absence, or the next one starting within the
+   * next 30 days (earliest first) — `null` when neither exists. Absences are all-day
+   * `time_blocks` rows carrying a `staffId` (spec 1.0.7 §1.4).
+   */
+  private async absencesByStaff(
+    providerId: string,
+    staffIds: string[],
+    repos: StaffRepos,
+  ): Promise<Map<string, StaffAbsenceInfo>> {
+    const map = new Map<string, StaffAbsenceInfo>();
+    if (staffIds.length === 0) return map;
+
+    const today = getBerlinToday();
+    const horizon = this.addDays(today, 30);
+    const rows = await repos.timeBlock
+      .createQueryBuilder('block')
+      .where('block.providerId = :providerId', { providerId })
+      .andWhere('block.staffId IN (:...staffIds)', { staffIds })
+      .andWhere('block.isAllDay = true')
+      .andWhere('block.endDate >= :today', { today })
+      .andWhere('block.startDate <= :horizon', { horizon })
+      .orderBy('block.startDate', 'ASC')
+      .getMany();
+
+    for (const block of rows) {
+      const staffId = block.staffId as string;
+      if (!map.has(staffId)) {
+        map.set(staffId, { startDate: block.startDate, endDate: block.endDate });
+      }
+    }
+    return map;
+  }
+
+  /** Public team list for the client app (spec 1.0.7 §3.4). Empty in classic mode. */
+  async listPublicStaff(
+    providerId: string,
+    serviceIds?: string[],
+  ): Promise<PublicStaffListItem[]> {
+    const provider = await this.providerRepo.findOne({ where: { id: providerId } });
+    // Fix 7 (HAI-11): the same public-status rule as the public profile — a
+    // pending/suspended/deleted provider is not visible, so its team list is a 404.
+    if (!provider || !isPublicProviderStatus(provider.status)) {
+      throw new NotFoundException('Anbieter nicht gefunden.');
+    }
+
+    const repos = this.reposFor();
+    if (!(await this.isTeamModeProvider(provider, repos))) return [];
+
+    let staffList = await repos.staff.find({
+      where: { providerId, isBookable: true },
+      relations: ['services'],
+      order: { sortOrder: 'ASC', createdAt: 'ASC' },
+    });
+    if (serviceIds && serviceIds.length) {
+      staffList = staffList.filter((s) =>
+        serviceIds.every((id) => (s.services ?? []).some((sv) => sv.id === id)),
+      );
+    }
+
+    const ids = staffList.map((s) => s.id);
+    const scheduleRows = ids.length
+      ? await repos.staffSchedule.find({ where: { staffId: In(ids), isOpen: true } })
+      : [];
+    const daysByStaff = new Map<string, number[]>();
+    for (const row of scheduleRows) {
+      const arr = daysByStaff.get(row.staffId) ?? [];
+      arr.push(row.dayOfWeek);
+      daysByStaff.set(row.staffId, arr);
+    }
+
+    const absences = await this.absencesByStaff(provider.id, ids, repos);
+
+    return staffList.map((s) => ({
+      id: s.id,
+      displayName: s.displayName,
+      avatarUrl: s.avatarUrl ?? null,
+      workingDaysLabel: this.workingDaysLabel(daysByStaff.get(s.id) ?? []),
+      absence: absences.get(s.id) ?? null,
+    }));
+  }
+
+  /** Public team block for the provider profile (spec 1.0.7 §2 rule 8). */
+  async getTeamForProfile(
+    provider: Provider,
+  ): Promise<{ teamMode: boolean; team: PublicTeamMember[] }> {
+    const repos = this.reposFor();
+    if (!(await this.isTeamModeProvider(provider, repos))) {
+      return { teamMode: false, team: [] };
+    }
+
+    const staffList = await repos.staff.find({
+      where: { providerId: provider.id, isBookable: true },
+      relations: ['services'],
+      order: { sortOrder: 'ASC', createdAt: 'ASC' },
+    });
+
+    const absences = await this.absencesByStaff(
+      provider.id,
+      staffList.map((s) => s.id),
+      repos,
+    );
+
+    return {
+      teamMode: true,
+      team: staffList.map((s) => ({
+        id: s.id,
+        displayName: s.displayName,
+        avatarUrl: s.avatarUrl ?? null,
+        serviceNames: (s.services ?? []).map((sv) => sv.name),
+        absence: absences.get(s.id) ?? null,
+      })),
+    };
   }
 }

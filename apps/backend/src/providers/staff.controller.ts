@@ -6,11 +6,13 @@ import {
   Delete,
   Body,
   Param,
+  Query,
   UseGuards,
   HttpCode,
   HttpStatus,
   ParseUUIDPipe,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { EmailVerifiedGuard } from '../auth/guards/email-verified.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -93,5 +95,21 @@ export class StaffController {
   @Roles(Role.PROVIDER)
   async getSetupStatus(@CurrentUser() user: User) {
     return this.staffService.getSetupStatus(user.id);
+  }
+
+  /**
+   * Public team list (spec 1.0.7 §3.4). Declared LAST so the `:id` param does not
+   * shadow the `me/*` routes above (same routing architecture KI as ProvidersController).
+   */
+  @Get(':id/staff')
+  @Throttle({ default: { limit: 60, ttl: 60 } })
+  async listPublicStaff(
+    @Param('id', ParseUUIDPipe) providerId: string,
+    @Query('serviceIds') serviceIds?: string,
+  ) {
+    return this.staffService.listPublicStaff(
+      providerId,
+      this.staffService.parseServiceIdsParam(serviceIds),
+    );
   }
 }

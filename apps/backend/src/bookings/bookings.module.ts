@@ -13,6 +13,7 @@ import { User } from '../entities/user.entity';
 import { Address } from '../entities/address.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
+import { ProvidersModule } from '../providers/providers.module';
 
 @Module({
   imports: [
@@ -28,6 +29,7 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     ]),
     NotificationsModule,
     AuthorizationModule,
+    ProvidersModule,
   ],
   controllers: [BookingsController],
   providers: [BookingsService, AppointmentSchedulerService],

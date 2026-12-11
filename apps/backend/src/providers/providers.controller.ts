@@ -316,7 +316,9 @@ export class ProvidersController {
   async getSlots(
     @Param('id', ParseUUIDPipe) id: string,
     @Query('date') date: string,
+    @Query('serviceIds') serviceIds?: string,
+    @Query('staffId') staffId?: string,
   ) {
-    return this.providersService.getAvailableSlots(id, date);
+    return this.providersService.getAvailableSlots(id, date, serviceIds, staffId);
   }
 }
