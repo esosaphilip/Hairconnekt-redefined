@@ -32,6 +32,11 @@ export function toBookingResponse(
   // HAI-16 §B.7: `pendingSince` is an internal expiry clock, never part of the API shape.
   delete raw.pendingSince;
 
+  // HAI-18 §5: the last-e-mailed marker is internal state, never part of the API shape.
+  delete raw.staffEmailedStaffId;
+  delete raw.staffEmailedDate;
+  delete raw.staffEmailedTime;
+
   // HAI-14: the raw `staff` entity (with e-mail etc.) must never reach the wire — the
   // public shape is built below from the allowlist.
   const staffSource: any = (booking as any).staff ?? null;

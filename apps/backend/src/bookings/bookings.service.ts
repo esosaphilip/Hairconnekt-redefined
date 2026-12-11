@@ -26,6 +26,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { AccessService } from '../authorization/access.service';
 import { berlinWallClockToUtcMs, getBerlinToday } from '../common/utils/berlin-time.util';
 import { StaffService } from '../providers/staff.service';
+import { StaffMailService } from '../providers/staff-mail.service';
 import { providerDayLockKey } from '../providers/staff-constants';
 import { toBookingResponse } from './booking-response.mapper';
 
@@ -76,6 +77,7 @@ export class BookingsService {
     private readonly notificationsService: NotificationsService,
     private readonly access: AccessService,
     private readonly staffService: StaffService,
+    private readonly staffMailService: StaffMailService,
     @InjectDataSource() private readonly dataSource?: DataSource,
   ) {}
 
@@ -1393,6 +1395,9 @@ export class BookingsService {
       }
     }
 
+    // HAI-18 §5: a mailed booking that ends as CANCELLED tells the person „storniert".
+    await this.staffMailService.onBookingCancelled(id);
+
     return this.findOne(id, user);
   }
 
@@ -1595,6 +1600,10 @@ export class BookingsService {
       }
     }
 
+    // HAI-18 §5: after the confirmation committed, decide new/moved/reassigned against the
+    // fresh row + the `staffEmailed*` record. Fire-and-forget, never fails this action.
+    await this.staffMailService.onBookingStateChanged(id);
+
     return this.findOne(id, user);
   }
 
@@ -1647,6 +1656,9 @@ export class BookingsService {
         );
       }
     }
+
+    // HAI-18 §5: a mailed booking that ends as CANCELLED tells the person „storniert".
+    await this.staffMailService.onBookingCancelled(id);
 
     return this.findOne(id, user);
   }
@@ -1865,6 +1877,12 @@ export class BookingsService {
           }`,
         );
       }
+    }
+
+    // HAI-18 §5: only when the person actually changed. A PENDING booking is back to
+    // "request" (no mail) — the mail follows on the next confirmation or the cancellation.
+    if (changed) {
+      await this.staffMailService.onBookingStateChanged(id);
     }
 
     return this.findOne(id, user);

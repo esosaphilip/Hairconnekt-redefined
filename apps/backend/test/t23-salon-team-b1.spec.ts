@@ -954,10 +954,12 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
 
     expect(await blockRepo.count()).toBe(2);
 
-    // Stack on top of B1, newest first: HAI-16 pendingSince (20261213000000, column only),
-    // HAI-10 index (20261212000000, schema-only), then HAI-9 rollback-safety
-    // (20261211000000). The two schema-only downs touch no data, so they are undone first
-    // before the rollback-safety down() deletes the absence.
+    // Stack on top of B1, newest first: HAI-18 staff e-mail tracking (20261214000000,
+    // columns only), HAI-16 pendingSince (20261213000000, column only), HAI-10 index
+    // (20261212000000, schema-only), then HAI-9 rollback-safety (20261211000000). The three
+    // schema-only downs touch no data, so they are undone first before the rollback-safety
+    // down() deletes the absence.
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-18 staff e-mail tracking (columns only)
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-16 pendingSince (column only)
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-10 index (schema-only)
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-9 rollback safety
@@ -1294,11 +1296,16 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
     expect(await fkDeleteRule('FK_time_blocks_staffId')).toBe('CASCADE');
 
     // Migrations stacked on top of B1, newest first:
-    //   1. HAI-16 20261213000000 — bookings.pendingSince (column only, no table)
-    //   2. HAI-10 20261212000000 — staff-aware active-slot index (indexes only, no table)
-    //   3. HAI-9  20261211000000 — schema-less (its down() only deletes staff absences)
-    //   4. HAI-8  20261210000000 — the B1 team tables
-    // The first three undos leave the team tables untouched; the fourth drops them.
+    //   1. HAI-18 20261214000000 — bookings.staffEmailed* (columns only, no table)
+    //   2. HAI-16 20261213000000 — bookings.pendingSince (column only, no table)
+    //   3. HAI-10 20261212000000 — staff-aware active-slot index (indexes only, no table)
+    //   4. HAI-9  20261211000000 — schema-less (its down() only deletes staff absences)
+    //   5. HAI-8  20261210000000 — the B1 team tables
+    // The first four undos leave the team tables untouched; the fifth drops them.
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-18 staff e-mail tracking
+    expect(await relationExists('staff')).toBe(true);
+    expect(await relationExists('staff_schedules')).toBe(true);
+
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-16 pendingSince
     expect(await relationExists('staff')).toBe(true);
     expect(await relationExists('staff_schedules')).toBe(true);

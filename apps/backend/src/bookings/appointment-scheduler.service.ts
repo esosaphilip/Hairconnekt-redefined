@@ -6,6 +6,7 @@ import { Booking, BookingStatus, CancelledBy } from '../entities/booking.entity'
 import { Provider } from '../entities/provider.entity';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
 import { StaffService } from '../providers/staff.service';
+import { StaffMailService } from '../providers/staff-mail.service';
 import { NotificationsService } from '../notifications/notifications.service';
 
 /** HAI-14: a team request that is not confirmed within this window expires. */
@@ -21,6 +22,7 @@ export class AppointmentSchedulerService {
     @InjectRepository(Provider)
     private readonly providerRepo: Repository<Provider>,
     private readonly staffService: StaffService,
+    private readonly staffMailService: StaffMailService,
     private readonly notificationsService: NotificationsService,
   ) {}
 
@@ -164,6 +166,10 @@ export class AppointmentSchedulerService {
               }`,
             );
           }
+
+          // HAI-18 §5: a mailed booking that expires ends as CANCELLED → "Termin storniert"
+          // to the person last e-mailed. The service no-ops for never-mailed bookings.
+          await this.staffMailService.onBookingCancelled(booking.id);
         }
       }
 

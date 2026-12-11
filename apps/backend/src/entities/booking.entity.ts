@@ -94,6 +94,21 @@ export class Booking {
   @Column({ type: 'timestamptz', nullable: true })
   pendingSince: Date | null;
 
+  /**
+   * HAI-18 §5: which team member was last e-mailed for which slot. NULL until the first
+   * team e-mail went out. `staffEmailedDate`/`staffEmailedTime` are the *slot* that person
+   * was told about — a later reschedule alone keeps them, so the next confirmation reads
+   * as "verschoben". Used to decide between new/moved/reassigned/cancelled.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  staffEmailedStaffId: string | null;
+
+  @Column({ type: 'date', nullable: true })
+  staffEmailedDate: string | null;
+
+  @Column({ type: 'time', nullable: true })
+  staffEmailedTime: string | null;
+
   @Column({ type: 'varchar', nullable: true, length: 500 })
   clientNotes: string;
 
