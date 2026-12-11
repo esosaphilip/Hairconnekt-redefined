@@ -33,6 +33,8 @@ export interface PublicTeamMember {
   displayName: string;
   avatarUrl: string | null;
   serviceNames: string[];
+  /** Fix 6 (HAI-11): current absence or the next one within 30 days, else null. */
+  absence: { startDate: string; endDate: string } | null;
 }
 
 export function toPublicProviderProfile(

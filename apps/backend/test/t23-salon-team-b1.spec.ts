@@ -654,6 +654,20 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
       .expect(201);
     const staffId = created.body.id;
 
+    // 1.0.7 (HAI-11 fix 2): a team salon answers the no-param (old-app) call with the
+    // team engine as "Keine Präferenz" — the union over all bookable people. A second,
+    // free person is therefore required to show that one person's holiday removes only
+    // her slots and does not blank the whole salon.
+    await request(ctx.app.getHttpServer())
+      .post('/api/v1/providers/me/staff')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        displayName: 'Nala',
+        serviceIds: [services[0].id],
+        schedule: staffSchedule([1, 2, 3, 4, 5, 6]),
+      })
+      .expect(201);
+
     const date = futureDate(7);
 
     const baseline = await request(ctx.app.getHttpServer())
@@ -938,8 +952,11 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
 
     expect(await blockRepo.count()).toBe(2);
 
-    // The newest migration is the HAI-9 rollback-safety one.
-    await ctx.dataSource.undoLastMigration({ transaction: 'each' });
+    // Stack on top of B1, newest first: HAI-10 index (20261212000000, schema-only),
+    // then HAI-9 rollback-safety (20261211000000). The index down() touches no data,
+    // so it must be undone first before the rollback-safety down() deletes the absence.
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-10 index (schema-only)
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-9 rollback safety
 
     const afterDown = await blockRepo.find();
     expect(afterDown).toHaveLength(1);
@@ -1273,15 +1290,15 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
     expect(await fkDeleteRule('FK_time_blocks_staffId')).toBe('CASCADE');
 
     // Migrations stacked on top of B1, newest first:
-    //   1. HAI-9  20261211000000 — schema-less (its down() only deletes staff absences)
-    //   2. HAI-10 20261210000001 — staff-aware active-slot index (indexes only, no table)
+    //   1. HAI-10 20261212000000 — staff-aware active-slot index (indexes only, no table)
+    //   2. HAI-9  20261211000000 — schema-less (its down() only deletes staff absences)
     //   3. HAI-8  20261210000000 — the B1 team tables
     // The first two undos leave the team tables untouched; the third drops them.
-    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-9
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-10 index
     expect(await relationExists('staff')).toBe(true);
     expect(await relationExists('staff_schedules')).toBe(true);
 
-    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-10
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-9
     expect(await relationExists('staff')).toBe(true);
     expect(await relationExists('staff_schedules')).toBe(true);
 

@@ -15,7 +15,7 @@ import { User } from '../entities/user.entity';
 import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
 import { TEAM_PROVIDER_TYPES, staffHoursLockKey } from './staff-constants';
-import { PublicTeamMember } from './public-provider';
+import { PublicTeamMember, isPublicProviderStatus } from './public-provider';
 import { CreateStaffDto, UpdateStaffDto, CreateStaffAbsenceDto, StaffScheduleDayDto } from './dto/staff.dto';
 
 interface DayHours {
@@ -76,12 +76,19 @@ export interface TeamSlot {
   isAvailable: boolean;
 }
 
+/** A staff member's current (or next, within 30 days) absence (spec 1.0.7 §3.4, Fix 6). */
+export interface StaffAbsenceInfo {
+  startDate: string;
+  endDate: string;
+}
+
 /** A public team member row (spec 1.0.7 §2 rule 8 / §3.4). */
 export interface PublicStaffListItem {
   id: string;
   displayName: string;
   avatarUrl: string | null;
   workingDaysLabel: string;
+  absence: StaffAbsenceInfo | null;
 }
 
 @Injectable()
@@ -1004,7 +1011,11 @@ export class StaffService {
     return out;
   }
 
-  /** True when the person can start a `durationMin` appointment at minute `m` (buffer excluded from the overlap). */
+  /**
+   * True when the person can start a `durationMin` appointment at minute `m`.
+   * Fix 3 (HAI-11): the new appointment occupies `[m, m + durationMin + bufferMin)` —
+   * its own buffer counts, exactly like the classic provider-wide conflict check.
+   */
   private personFreeAt(
     person: TeamPersonState,
     m: number,
@@ -1015,7 +1026,7 @@ export class StaffService {
     if (person.blockedAllDay) return false;
     if (m + durationMin + bufferMin > person.closeMin) return false;
     return !person.occupied.some((range) =>
-      this.intervalsOverlap(m, m + durationMin, range.start, range.end),
+      this.intervalsOverlap(m, m + durationMin + bufferMin, range.start, range.end),
     );
   }
 
@@ -1073,7 +1084,8 @@ export class StaffService {
       return { slots: day.slots };
     }
 
-    for (let i = 1; i <= 14; i++) {
+    // Fix 4 (HAI-11): search a 30-day horizon (was 14) for the next day with a free start.
+    for (let i = 1; i <= 30; i++) {
       const next = this.addDays(dateStr, i);
       const future = await this.computeTeamDay(provider, next, opts, false, -1, repos);
       if (future.availableMinutes.length > 0) {
@@ -1084,7 +1096,12 @@ export class StaffService {
     return { slots: day.slots };
   }
 
-  /** Next free starts for the same person/services, used for the 409 `alternatives`. */
+  /**
+   * Next free starts used for the 409 `alternatives`: free starts after the requested
+   * time on the same day first, then the following days, until three are found or a
+   * 14-day horizon is searched (Fix 5, HAI-11). `opts` keeps the same person when a
+   * `staffId` was given, or any candidate for "Keine Präferenz".
+   */
   private async buildAlternatives(
     provider: Provider,
     dateStr: string,
@@ -1092,11 +1109,25 @@ export class StaffService {
     afterMinute: number,
     repos: StaffRepos,
   ): Promise<Array<{ date: string; time: string }>> {
+    const out: Array<{ date: string; time: string }> = [];
+
     const day = await this.computeTeamDay(provider, dateStr, opts, false, -1, repos);
-    return day.availableMinutes
-      .filter((m) => m > afterMinute)
-      .slice(0, 3)
-      .map((m) => ({ date: dateStr, time: this.minutesToTime(m) }));
+    for (const m of day.availableMinutes) {
+      if (m <= afterMinute) continue;
+      out.push({ date: dateStr, time: this.minutesToTime(m) });
+      if (out.length >= 3) return out;
+    }
+
+    for (let i = 1; i <= 14; i++) {
+      const next = this.addDays(dateStr, i);
+      const future = await this.computeTeamDay(provider, next, opts, false, -1, repos);
+      for (const m of future.availableMinutes) {
+        out.push({ date: next, time: this.minutesToTime(m) });
+        if (out.length >= 3) return out;
+      }
+    }
+
+    return out;
   }
 
   /**
@@ -1193,13 +1224,51 @@ export class StaffService {
       .join(', ');
   }
 
+  /**
+   * Fix 6 (HAI-11): the person's current absence, or the next one starting within the
+   * next 30 days (earliest first) — `null` when neither exists. Absences are all-day
+   * `time_blocks` rows carrying a `staffId` (spec 1.0.7 §1.4).
+   */
+  private async absencesByStaff(
+    providerId: string,
+    staffIds: string[],
+    repos: StaffRepos,
+  ): Promise<Map<string, StaffAbsenceInfo>> {
+    const map = new Map<string, StaffAbsenceInfo>();
+    if (staffIds.length === 0) return map;
+
+    const today = getBerlinToday();
+    const horizon = this.addDays(today, 30);
+    const rows = await repos.timeBlock
+      .createQueryBuilder('block')
+      .where('block.providerId = :providerId', { providerId })
+      .andWhere('block.staffId IN (:...staffIds)', { staffIds })
+      .andWhere('block.isAllDay = true')
+      .andWhere('block.endDate >= :today', { today })
+      .andWhere('block.startDate <= :horizon', { horizon })
+      .orderBy('block.startDate', 'ASC')
+      .getMany();
+
+    for (const block of rows) {
+      const staffId = block.staffId as string;
+      if (!map.has(staffId)) {
+        map.set(staffId, { startDate: block.startDate, endDate: block.endDate });
+      }
+    }
+    return map;
+  }
+
   /** Public team list for the client app (spec 1.0.7 §3.4). Empty in classic mode. */
   async listPublicStaff(
     providerId: string,
     serviceIds?: string[],
   ): Promise<PublicStaffListItem[]> {
     const provider = await this.providerRepo.findOne({ where: { id: providerId } });
-    if (!provider) throw new NotFoundException('Anbieter nicht gefunden.');
+    // Fix 7 (HAI-11): the same public-status rule as the public profile — a
+    // pending/suspended/deleted provider is not visible, so its team list is a 404.
+    if (!provider || !isPublicProviderStatus(provider.status)) {
+      throw new NotFoundException('Anbieter nicht gefunden.');
+    }
 
     const repos = this.reposFor();
     if (!(await this.isTeamModeProvider(provider, repos))) return [];
@@ -1226,11 +1295,14 @@ export class StaffService {
       daysByStaff.set(row.staffId, arr);
     }
 
+    const absences = await this.absencesByStaff(provider.id, ids, repos);
+
     return staffList.map((s) => ({
       id: s.id,
       displayName: s.displayName,
       avatarUrl: s.avatarUrl ?? null,
       workingDaysLabel: this.workingDaysLabel(daysByStaff.get(s.id) ?? []),
+      absence: absences.get(s.id) ?? null,
     }));
   }
 
@@ -1249,6 +1321,12 @@ export class StaffService {
       order: { sortOrder: 'ASC', createdAt: 'ASC' },
     });
 
+    const absences = await this.absencesByStaff(
+      provider.id,
+      staffList.map((s) => s.id),
+      repos,
+    );
+
     return {
       teamMode: true,
       team: staffList.map((s) => ({
@@ -1256,6 +1334,7 @@ export class StaffService {
         displayName: s.displayName,
         avatarUrl: s.avatarUrl ?? null,
         serviceNames: (s.services ?? []).map((sv) => sv.name),
+        absence: absences.get(s.id) ?? null,
       })),
     };
   }

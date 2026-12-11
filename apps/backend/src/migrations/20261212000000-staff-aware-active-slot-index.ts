@@ -15,12 +15,18 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  *    (provider, date, time, staff), so the same person cannot be double-booked while
  *    two people can work in parallel.
  *
- * Timestamp intentionally sits between the B1 team model (`20261210000000`, which adds
- * `bookings.staffId`) and the HAI-9 rollback-safety migration (`20261211000000`), so that
- * migration stays the newest and its `down()` still runs first on rollback.
+ * Timestamp (`20261212000000`) sits *after* both the B1 team model
+ * (`20261210000000`, which adds `bookings.staffId`) and the HAI-9 rollback-safety
+ * migration (`20261211000000`). Production already applied those two, so this index
+ * migration runs last there and in the test DB.
+ *
+ * `down()` restores the classic provider-wide unique index. It therefore FAILS if two
+ * team members currently have active (non-cancelled) bookings at the same start time —
+ * the recreated provider-wide index would reject that pair. That is expected: a
+ * rollback requires those duplicate-slot bookings to be cleared first.
  */
-export class StaffAwareActiveSlotIndex20261210000001 implements MigrationInterface {
-  name = 'StaffAwareActiveSlotIndex20261210000001';
+export class StaffAwareActiveSlotIndex20261212000000 implements MigrationInterface {
+  name = 'StaffAwareActiveSlotIndex20261212000000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     // Idempotent: a partially applied / interrupted run must be re-runnable.

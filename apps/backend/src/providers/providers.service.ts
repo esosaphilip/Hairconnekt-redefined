@@ -852,16 +852,20 @@ export class ProvidersService {
       return { date: dateStr, providerId, slots: [] };
     }
 
-    // Team path: only for a team-mode provider AND when a new param was supplied.
-    // Without new params the classic body stays byte-identical (t24 test 1 / t23).
+    // Team path: for a team-mode provider the team engine always answers. With no new
+    // params an old app gets "Keine Präferenz" (union over all bookable people, 30-min
+    // length) in the classic response shape `{ date, providerId, slots }`.
+    // Classic providers are unaffected (t24 test 1 / t23 stay byte-identical).
     const wantsTeam = serviceIds !== undefined || staffId !== undefined;
-    if (wantsTeam && (await this.staffService.isTeamModeProvider(provider))) {
+    if (await this.staffService.isTeamModeProvider(provider)) {
       const { slots, nextAvailableDate } = await this.staffService.getTeamSlots(
         provider,
         dateParam,
         { serviceIds, staffId },
       );
-      return nextAvailableDate
+      // `nextAvailableDate` is only meaningful to new clients that sent a new param;
+      // old apps keep the classic shape without it.
+      return wantsTeam && nextAvailableDate
         ? { date: dateParam, providerId, slots, nextAvailableDate }
         : { date: dateParam, providerId, slots };
     }

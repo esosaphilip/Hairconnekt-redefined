@@ -11,7 +11,7 @@ import {
   createTestClient,
   futureDateOnWeekday,
 } from './test-factories';
-import { Provider, ProviderType } from '../src/entities/provider.entity';
+import { Provider, ProviderType, ProviderStatus } from '../src/entities/provider.entity';
 import { AvailabilitySchedule } from '../src/entities/availability-schedule.entity';
 import { Service } from '../src/entities/service.entity';
 import { Staff } from '../src/entities/staff.entity';
@@ -20,6 +20,7 @@ import { TimeBlock } from '../src/entities/time-block.entity';
 import { Booking, BookingStatus } from '../src/entities/booking.entity';
 import { PUBLIC_PROVIDER_PROFILE_KEYS } from '../src/providers/public-provider';
 import { BookingsService } from '../src/bookings/bookings.service';
+import { getBerlinToday } from '../src/common/utils/berlin-time.util';
 
 /** Seven-day weekly hours (0 = Sunday). `openDays` are open `open`–`close`. */
 function weekly(openDays: number[], open = '10:00', close = '18:00') {
@@ -43,6 +44,13 @@ function gridTimes(openMinutes: number, closeMinutes: number, step: number): str
     out.push(`${h}:${mm}`);
   }
   return out;
+}
+
+/** Adds `days` to an ISO date string (UTC-safe) and returns the new ISO date. */
+function addDaysLocal(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
 const MON_SAT = [1, 2, 3, 4, 5, 6];
@@ -364,7 +372,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
   // ═══════════════════════════ TEAM MODE ═════════════════════════════════
 
   // 6
-  it("6. team slots with staffId: person's hours, 30-min grid, buffer only after existing bookings", runTest(async () => {
+  it("6. team slots with staffId: person's hours, 30-min grid, buffer counted on both sides", runTest(async () => {
     setMode('on');
     const { provider, services } = await createTestProvider(ctx.dataSource);
     await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
@@ -400,7 +408,11 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     expect(slotAt(res2.body.slots, '12:00')!.available).toBe(false);
     expect(slotAt(res2.body.slots, '13:00')!.available).toBe(false);
     expect(slotAt(res2.body.slots, '13:30')!.available).toBe(true);
-    expect(slotAt(res2.body.slots, '11:30')!.available).toBe(true);
+    // Fix 3 (HAI-11): the new appointment occupies [m, m + 30 + 15). The booking at
+    // 12:00 occupies [12:00, 13:15). 11:30 → [11:30, 12:15) overlaps → not free;
+    // 11:00 → [11:00, 11:45) still fits before 12:00.
+    expect(slotAt(res2.body.slots, '11:30')!.available).toBe(false);
+    expect(slotAt(res2.body.slots, '11:00')!.available).toBe(true);
   }));
 
   // 7
@@ -889,11 +901,13 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
 
     expect(res.body.map((s: { id: string }) => s.id)).toEqual([anna.id]);
     expect(Object.keys(res.body[0]).sort()).toEqual(
-      ['avatarUrl', 'displayName', 'id', 'workingDaysLabel'].sort(),
+      ['absence', 'avatarUrl', 'displayName', 'id', 'workingDaysLabel'].sort(),
     );
     expect(res.body[0]).not.toHaveProperty('email');
     expect(res.body[0]).not.toHaveProperty('isOwner');
     expect(typeof res.body[0].workingDaysLabel).toBe('string');
+    // Fix 6 (HAI-11): no absence on file → explicit null.
+    expect(res.body[0].absence).toBeNull();
   }));
 
   // 22
@@ -912,6 +926,9 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     expect(res.body.team[0].id).toBe(anna.id);
     expect(res.body.team[0].displayName).toBe('Anna');
     expect(res.body.team[0].serviceNames).toEqual([services[0].name]);
+    // Fix 6 (HAI-11): every team member carries an explicit `absence` field.
+    expect(res.body.team[0]).toHaveProperty('absence');
+    expect(res.body.team[0].absence).toBeNull();
     // Every pre-existing public profile key must still be present (additive change only).
     expect([...PUBLIC_PROVIDER_PROFILE_KEYS].every((k) => k in res.body)).toBe(true);
     // New keys added by B2a.
@@ -952,5 +969,242 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     await getSlots(provider.id, WED(), '&foo=bar&baz=1').expect(200);
     await getSlots(provider.id, WED(), '&staffId=not-a-uuid').expect(400);
     await getSlots(provider.id, WED(), '&serviceIds=not-a-uuid').expect(400);
+  }));
+
+  // ═════════════════ HAI-11 review corrections (spec 1.0.7 B2a) ═════════════════
+
+  // 25 — Fix 2: old apps (no new params) on a team salon use the team engine.
+  it('25. old app (no new params) on a team salon answers via the team engine', runTest(async () => {
+    setMode('on');
+
+    // Part A: only Amaka works 10–12 → "Keine Präferenz" offers nothing after 11:30.
+    const solo = await createTestProvider(ctx.dataSource);
+    await setSalonHours(solo.provider.id, MON_SAT, '10:00', '18:00');
+    await makeStaff(solo.provider, {
+      displayName: 'Amaka',
+      services: [solo.services[0]],
+      openDays: MON_SAT,
+      open: '10:00',
+      close: '12:00',
+    });
+
+    const res = await getSlots(solo.provider.id, WED()).expect(200);
+    const times = availableTimes(res.body.slots);
+    expect(times).toContain('10:00');
+    expect(times).toContain('11:30');
+    expect(times).not.toContain('12:00');
+    expect(times.every((t) => t <= '11:30')).toBe(true);
+    // Old-app response shape is the classic one: no `nextAvailableDate`.
+    expect(Object.keys(res.body).sort()).toEqual(['date', 'providerId', 'slots']);
+
+    // Part B: Amaka is booked at 12:00 but Nala is free → 12:00 stays available.
+    const two = await createTestProvider(ctx.dataSource);
+    await setSalonHours(two.provider.id, MON_SAT, '10:00', '18:00');
+    const amaka = await makeStaff(two.provider, {
+      displayName: 'Amaka',
+      services: [two.services[0]],
+    });
+    await makeStaff(two.provider, { displayName: 'Nala', services: [two.services[0]] });
+    const { user: client } = await createTestClient(ctx.dataSource);
+    await directBooking({
+      providerId: two.provider.id,
+      clientId: client.id,
+      services: [two.services[0]],
+      scheduledDate: WED(),
+      scheduledTime: '12:00',
+      staffId: amaka.id,
+    });
+
+    const res2 = await getSlots(two.provider.id, WED()).expect(200);
+    expect(slotAt(res2.body.slots, '12:00')!.available).toBe(true);
+  }));
+
+  // 26 — Fix 3: the new booking's own buffer counts (create → 409).
+  it("26. create 409s when the new appointment's own buffer reaches the next booking", runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const short30 = await addService(provider.id, services[0].categoryId, '30 min', 30);
+    const amaka = await makeStaff(provider, { displayName: 'Amaka', services: [short30] });
+    await setBuffer(provider.id, 15);
+
+    const { user: client } = await createTestClient(ctx.dataSource);
+    await directBooking({
+      providerId: provider.id,
+      clientId: client.id,
+      services: [short30],
+      scheduledDate: WED(),
+      scheduledTime: '12:00',
+      staffId: amaka.id,
+    });
+
+    const { token } = await createTestClient(ctx.dataSource);
+    // 11:30 + 30 + 15 = 12:15 overlaps the [12:00, 12:45) booking → 409.
+    const res = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [short30.id],
+      scheduledDate: WED(),
+      scheduledTime: '11:30',
+      isMobile: false,
+      staffId: amaka.id,
+    }).expect(409);
+    expect(res.body.errorCode).toBe('SLOT_TAKEN');
+
+    // 11:00 + 30 + 15 = 11:45 still fits → 201.
+    await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [short30.id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+      staffId: amaka.id,
+    }).expect(201);
+  }));
+
+  // 27 — Fix 4: nextAvailableDate searches a 30-day horizon.
+  it('27. nextAvailableDate reaches a free day beyond the old 14-day horizon', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, [0, 1, 2, 3, 4, 5, 6], '10:00', '18:00');
+    const anna = await makeStaff(provider, {
+      displayName: 'Anna',
+      services: [services[0]],
+      openDays: MON_SAT,
+    });
+
+    const date = WED();
+    const blockRepo = ctx.dataSource.getRepository(TimeBlock);
+    await blockRepo.save(
+      blockRepo.create({
+        providerId: provider.id,
+        staffId: anna.id,
+        startDate: date,
+        endDate: addDaysLocal(date, 15),
+        isAllDay: true,
+        reason: 'Urlaub',
+      }),
+    );
+
+    const res = await getSlots(provider.id, date, `&staffId=${anna.id}`).expect(200);
+    expect(availableTimes(res.body.slots).length).toBe(0);
+    // The absence ends on day +15, so the first free day is day +16 (within 30).
+    expect(res.body.nextAvailableDate).toBe(addDaysLocal(date, 16));
+  }));
+
+  // 28 — Fix 5: alternatives span the following days when today is full.
+  it('28. 409 alternatives fall on a later day when the rest of today is booked', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const amaka = await makeStaff(provider, { displayName: 'Amaka', services: [services[0]] });
+    const { user: client } = await createTestClient(ctx.dataSource);
+
+    const date = WED();
+    // Fill every 60-min slot on the requested day: 10:00 … 17:00.
+    for (let h = 10; h <= 17; h++) {
+      await directBooking({
+        providerId: provider.id,
+        clientId: client.id,
+        services: [services[0]],
+        scheduledDate: date,
+        scheduledTime: `${h.toString().padStart(2, '0')}:00`,
+        staffId: amaka.id,
+      });
+    }
+
+    const { token } = await createTestClient(ctx.dataSource);
+    const res = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: date,
+      scheduledTime: '10:00',
+      isMobile: false,
+      staffId: amaka.id,
+    }).expect(409);
+
+    expect(res.body.errorCode).toBe('SLOT_TAKEN');
+    expect(res.body.alternatives.length).toBeGreaterThan(0);
+    // Nothing left today → every alternative is on a later day.
+    expect(
+      res.body.alternatives.every((a: { date: string }) => a.date > date),
+    ).toBe(true);
+  }));
+
+  // 29 — Fix 6: absence on the staff list and the profile team.
+  it('29. GET /staff and the profile team expose absence (current or next within 30 days)', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const future = await makeStaff(provider, { displayName: 'Future', services: [services[0]] });
+    const far = await makeStaff(provider, { displayName: 'Far', services: [services[0]] });
+    const blockRepo = ctx.dataSource.getRepository(TimeBlock);
+
+    const today = getBerlinToday();
+    const inThree = addDaysLocal(today, 3);
+    // Anna: a current absence (started today).
+    await blockRepo.save(
+      blockRepo.create({ providerId: provider.id, staffId: anna.id, startDate: today, endDate: inThree, isAllDay: true, reason: 'Urlaub' }),
+    );
+    // Future: the next absence within 30 days.
+    const inTen = addDaysLocal(today, 10);
+    await blockRepo.save(
+      blockRepo.create({ providerId: provider.id, staffId: future.id, startDate: inTen, endDate: inTen, isAllDay: true, reason: 'Urlaub' }),
+    );
+    // Far: only an absence beyond 30 days → ignored.
+    const inForty = addDaysLocal(today, 40);
+    await blockRepo.save(
+      blockRepo.create({ providerId: provider.id, staffId: far.id, startDate: inForty, endDate: inForty, isAllDay: true, reason: 'Urlaub' }),
+    );
+
+    const staffRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/staff`)
+      .expect(200);
+    const staffById = (id: string) =>
+      staffRes.body.find((s: { id: string }) => s.id === id);
+    expect(staffById(anna.id).absence).toEqual({ startDate: today, endDate: inThree });
+    expect(staffById(future.id).absence).toEqual({ startDate: inTen, endDate: inTen });
+    expect(staffById(far.id).absence).toBeNull();
+
+    const profile = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}`)
+      .expect(200);
+    const member = (id: string) =>
+      profile.body.team.find((m: { id: string }) => m.id === id);
+    expect(member(anna.id).absence).toEqual({ startDate: today, endDate: inThree });
+    expect(member(future.id).absence).toEqual({ startDate: inTen, endDate: inTen });
+    expect(member(far.id).absence).toBeNull();
+  }));
+
+  // 30 — Fix 7: a non-public provider's staff list is a 404.
+  it('30. GET /staff 404s for a pending/suspended/deleted provider', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const providerRepo = ctx.dataSource.getRepository(Provider);
+
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/staff`)
+      .expect(200);
+
+    await providerRepo.update(provider.id, { status: ProviderStatus.PENDING });
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/staff`)
+      .expect(404);
+
+    await providerRepo.update(provider.id, { status: ProviderStatus.SUSPENDED });
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/staff`)
+      .expect(404);
+
+    await providerRepo.update(provider.id, { status: ProviderStatus.APPROVED });
+    const back = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/staff`)
+      .expect(200);
+    expect(back.body.length).toBe(1);
+
+    await providerRepo.softRemove(await providerRepo.findOneByOrFail({ id: provider.id }));
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/staff`)
+      .expect(404);
   }));
 });
