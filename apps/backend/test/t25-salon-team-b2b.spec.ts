@@ -304,19 +304,23 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
    * HAI-16 §A: simulates a concurrent write that lands after the outer read but before
    * the provider-day lock — the gap the row lock (`SELECT … FOR UPDATE`) closes.
    * `before` runs exactly once, in front of the first lock attempt.
+   *
+   * HAI-17: the single-day helper now delegates to `runWithProviderDayLocks` (the core
+   * that takes one or several day locks), so accept, reassign and reschedule are all
+   * stubbed at the same seam.
    */
   const raceBeforeLock = (before: () => Promise<void>) => {
     const bookingsService = ctx.module.get(BookingsService) as any;
-    const realLock = bookingsService.runWithProviderDayLock.bind(bookingsService);
+    const realLock = bookingsService.runWithProviderDayLocks.bind(bookingsService);
     let applied = false;
     return jest
-      .spyOn(bookingsService, 'runWithProviderDayLock')
-      .mockImplementation(async (providerId: string, date: string, work: any) => {
+      .spyOn(bookingsService, 'runWithProviderDayLocks')
+      .mockImplementation(async (providerId: string, dates: string[], work: any) => {
         if (!applied) {
           applied = true;
           await before();
         }
-        return realLock(providerId, date, work);
+        return realLock(providerId, dates, work);
       });
   };
 
@@ -1621,5 +1625,188 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
     const { token } = await salonWithTeam(['Anna']);
     const valid = '00000000-0000-4000-8000-000000000000';
     await bulkComplete(token, [valid, 5] as unknown as string[]).expect(400);
+  }));
+
+  // ══════════════════ HAI-17: the new-day lock on a move (added in t25) ═══════
+
+  const staffConstantsModule = () =>
+    require('../src/providers/staff-constants') as {
+      providerDayLockKey: (providerId: string, date: string) => string;
+    };
+
+  // 40 (a) — a cross-day move takes BOTH day locks (old + new), sorted, before the slot check.
+  it('40. HAI-17: a cross-day reschedule takes the old-day AND new-day locks, sorted, before the slot check', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna']);
+    const oldDate = WED();
+    const newDate = THU();
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: oldDate, scheduledTime: '11:00', staffId: staff[0].id,
+    });
+
+    const events: string[] = [];
+    const staffConstants = staffConstantsModule();
+    const realKey = staffConstants.providerDayLockKey;
+    const keySpy = jest
+      .spyOn(staffConstants, 'providerDayLockKey')
+      .mockImplementation((providerId: string, date: string) => {
+        if (providerId.toLowerCase() === provider.id.toLowerCase()) events.push(`lock:${date}`);
+        return realKey(providerId, date);
+      });
+    const staffService = ctx.module.get(StaffService);
+    const realFree = staffService.isStaffFreeForBooking.bind(staffService);
+    const freeSpy = jest
+      .spyOn(staffService, 'isStaffFreeForBooking')
+      .mockImplementation(async (...args: any[]) => {
+        events.push('slot-check');
+        return realFree(...(args as Parameters<typeof realFree>));
+      });
+    try {
+      await reschedule(clientToken, booking.id, {
+        scheduledDate: newDate, scheduledTime: '12:00',
+      }).expect(200);
+    } finally {
+      keySpy.mockRestore();
+      freeSpy.mockRestore();
+    }
+
+    // Both day locks for this provider, in sorted order, and both before the slot check.
+    expect(events.filter((e) => e.startsWith('lock:'))).toEqual(
+      [...new Set([oldDate, newDate])].sort().map((d) => `lock:${d}`),
+    );
+    const slotIdx = events.indexOf('slot-check');
+    expect(slotIdx).toBeGreaterThanOrEqual(0);
+    const lastLockIdx = Math.max(
+      ...events.map((e, i) => (e.startsWith('lock:') ? i : -1)),
+    );
+    expect(lastLockIdx).toBeLessThan(slotIdx);
+    expect(lastLockIdx).toBeGreaterThanOrEqual(0);
+  }));
+
+  // 41 (b) — the new-day lock is held WHILE the new slot is checked (no double booking).
+  it('41. HAI-17: the reschedule holds the new-day provider-day lock during the slot check (no double booking)', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna']);
+    const oldDate = WED();
+    const newDate = THU();
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: oldDate, scheduledTime: '11:00', staffId: staff[0].id,
+    });
+
+    const newDayKey = staffConstantsModule().providerDayLockKey(provider.id, newDate);
+    const staffService = ctx.module.get(StaffService);
+    const realFree = staffService.isStaffFreeForBooking.bind(staffService);
+    let newDayLockHeldDuringCheck: boolean | null = null;
+    const freeSpy = jest
+      .spyOn(staffService, 'isStaffFreeForBooking')
+      .mockImplementation(async (...args: any[]) => {
+        if (newDayLockHeldDuringCheck === null) {
+          // A concurrent create on the new day would take this exact lock. Probe it from
+          // a separate connection while the check runs: a held lock means the create waits.
+          const probe = ctx.dataSource.createQueryRunner();
+          await probe.connect();
+          try {
+            const rows = await probe.query(
+              'SELECT pg_try_advisory_xact_lock(hashtext($1::text)) AS ok',
+              [newDayKey],
+            );
+            newDayLockHeldDuringCheck = rows[0].ok === false;
+          } finally {
+            await probe.release();
+          }
+        }
+        return realFree(...(args as Parameters<typeof realFree>));
+      });
+    try {
+      await reschedule(clientToken, booking.id, {
+        scheduledDate: newDate, scheduledTime: '12:00',
+      }).expect(200);
+    } finally {
+      freeSpy.mockRestore();
+    }
+
+    expect(newDayLockHeldDuringCheck).toBe(true);
+    // The move kept exactly one booking for this person on the new day.
+    const onNewDay = await ctx.dataSource.getRepository(Booking).find({
+      where: { providerId: provider.id, staffId: staff[0].id, scheduledDate: newDate },
+    });
+    expect(onNewDay).toHaveLength(1);
+    expect(onNewDay[0].id).toBe(booking.id);
+  }));
+
+  // 42 (c) — a same-day move takes exactly one lock and still works.
+  it('42. HAI-17: a same-day reschedule takes a single lock and still works', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna']);
+    const date = WED();
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '11:00', staffId: staff[0].id,
+    });
+
+    const staffConstants = staffConstantsModule();
+    const spy = jest.spyOn(staffConstants, 'providerDayLockKey');
+    let keysForProvider: string[] = [];
+    try {
+      await reschedule(clientToken, booking.id, {
+        scheduledDate: date, scheduledTime: '14:00',
+      }).expect(200);
+      // Read the recorded keys BEFORE `mockRestore()` (which clears them).
+      keysForProvider = spy.mock.results
+        .map((r) => r.value as string)
+        .filter((k) => k.startsWith(`${provider.id}|`));
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(keysForProvider).toEqual([`${provider.id}|${date}`]);
+    expect((await bookingRow(booking.id)).scheduledTime.startsWith('14:00')).toBe(true);
+  }));
+
+  // 43 (d) — the row moved before the lock → retry once → 409 BOOKING_CHANGED if it moved again.
+  it('43. HAI-17: a booking that moved meanwhile retries once and then 409 BOOKING_CHANGED', runTest(async () => {
+    setMode('on');
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna']);
+    const start = WED();
+    const target = FRI();
+    const move1 = THU();
+    const move2 = addDaysLocal(THU(), 7);
+    expect(new Set([start, target, move1, move2]).size).toBe(4);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: start, scheduledTime: '11:00', staffId: staff[0].id,
+    });
+
+    const bookingsService = ctx.module.get(BookingsService) as any;
+    const realLocks = bookingsService.runWithProviderDayLocks.bind(bookingsService);
+    let call = 0;
+    const spy = jest
+      .spyOn(bookingsService, 'runWithProviderDayLocks')
+      .mockImplementation(async (providerId: string, dates: string[], work: any) => {
+        call += 1;
+        // The row is moved again before each lock attempt: attempt 1 (read `start`) sees
+        // `move1`, attempt 2 (read `move1`) sees `move2` → no third attempt.
+        const movedTo = call === 1 ? move1 : move2;
+        await ctx.dataSource.getRepository(Booking).update(booking.id, { scheduledDate: movedTo });
+        return realLocks(providerId, dates, work);
+      });
+    let status = 0;
+    let errorCode: string | undefined;
+    try {
+      const res = await reschedule(clientToken, booking.id, {
+        scheduledDate: target, scheduledTime: '12:00',
+      });
+      status = res.status;
+      errorCode = res.body.errorCode;
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(call).toBe(2);
+    expect(status).toBe(409);
+    expect(errorCode).toBe('BOOKING_CHANGED');
+    expect((await bookingRow(booking.id)).scheduledDate).toBe(move2);
   }));
 });

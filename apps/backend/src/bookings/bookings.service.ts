@@ -211,14 +211,19 @@ export class BookingsService {
   }
 
   /**
-   * HAI-14: runs `work` in a transaction that first takes the same provider-day lock as
-   * create, on either write path (real DataSource, or the repository connection when the
-   * service was constructed without one — mirrored by the tests). Used by accept,
-   * reassign and reschedule so all team writes serialise per provider and day.
+   * HAI-14 / HAI-17: runs `work` in a transaction that first takes the provider-day
+   * lock(s) for every given date, on either write path (real DataSource, or the repository
+   * connection when the service was constructed without one — mirrored by the tests).
+   *
+   * HAI-17: a move takes the locks for BOTH the booking's current day and its new day, so
+   * a concurrent create on the new day cannot double-book the person. Every key comes from
+   * the one shared builder (`providerDayLockKey`, inside `acquireProviderDayXactLock`);
+   * duplicate dates collapse to one lock and the dates are acquired in **sorted** order,
+   * so two crossing reschedules (A→B, B→A) can never deadlock.
    */
-  private async runWithProviderDayLock<T>(
+  private async runWithProviderDayLocks<T>(
     providerId: string,
-    scheduledDate: string,
+    scheduledDates: string[],
     work: (manager: EntityManager) => Promise<T>,
   ): Promise<T> {
     const manager =
@@ -231,7 +236,9 @@ export class BookingsService {
       await queryRunner.connect();
       await queryRunner.startTransaction();
       started = true;
-      await this.acquireProviderDayXactLock(queryRunner.manager, providerId, scheduledDate);
+      for (const date of [...new Set(scheduledDates)].sort()) {
+        await this.acquireProviderDayXactLock(queryRunner.manager, providerId, date);
+      }
       const result = await work(queryRunner.manager);
       await queryRunner.commitTransaction();
       return result;
@@ -247,6 +254,15 @@ export class BookingsService {
     } finally {
       await queryRunner.release();
     }
+  }
+
+  /** HAI-14: single-day case of `runWithProviderDayLocks` (accept, reassign). */
+  private runWithProviderDayLock<T>(
+    providerId: string,
+    scheduledDate: string,
+    work: (manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    return this.runWithProviderDayLocks(providerId, [scheduledDate], work);
   }
 
   /**
@@ -281,6 +297,55 @@ export class BookingsService {
       });
 
     const first = await runOnce(lockedDate);
+    if (first.done) return first.value;
+
+    const second = await runOnce(first.date);
+    if (second.done) return second.value;
+
+    throw new ConflictException({
+      message: 'Der Termin wurde gerade geändert. Bitte neu laden.',
+      errorCode: 'BOOKING_CHANGED',
+    });
+  }
+
+  /**
+   * HAI-17: the reschedule path. A move to another day must hold the provider-day lock for
+   * BOTH the booking's current date (`expectedDate`, read before the lock) and the new date
+   * (`targetDate`) — otherwise a create on the new day could slip in between the new-slot
+   * check and the save and double-book the person. Both keys are taken in one transaction
+   * in sorted order (see `runWithProviderDayLocks`).
+   *
+   * The row is read `FOR UPDATE`; if its `scheduledDate` no longer equals `expectedDate`
+   * (a concurrent move) the lock is retried once on the row's new current date, still
+   * holding the target date. If it moved again the booking is 409 `BOOKING_CHANGED`.
+   */
+  private async withLockedBookingForMove<T>(
+    bookingId: string,
+    providerId: string,
+    expectedDate: string,
+    targetDate: string,
+    work: (row: Booking, manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    type Attempt = { done: true; value: T } | { done: false; date: string };
+
+    const runOnce = (lockedDate: string): Promise<Attempt> =>
+      this.runWithProviderDayLocks(
+        providerId,
+        [lockedDate, targetDate],
+        async (manager): Promise<Attempt> => {
+          const row = await manager.getRepository(Booking).findOne({
+            where: { id: bookingId },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (!row) throw new NotFoundException('Booking not found');
+          if (row.scheduledDate !== lockedDate) {
+            return { done: false, date: row.scheduledDate };
+          }
+          return { done: true, value: await work(row, manager) };
+        },
+      );
+
+    const first = await runOnce(expectedDate);
     if (first.done) return first.value;
 
     const second = await runOnce(first.date);
@@ -1087,16 +1152,20 @@ export class BookingsService {
 
     let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
 
-    // Spec 1.0.7 §3.3 / HAI-14 / HAI-16 §A.1: the same provider-day lock as create, on
-    // either write path. The booking is re-read FOR UPDATE inside the lock; the status
-    // and the assigned person used below come from that fresh row, never from the read
-    // above. A concurrent day move retries once on the row's new date (§A.2).
+    // Spec 1.0.7 §3.3 / HAI-14 / HAI-16 §A.1 / HAI-17: the same provider-day lock as
+    // create, on either write path. A move takes the locks for the booking's current day
+    // (`initialBooking.scheduledDate`) AND the new day, so a create on the new day cannot
+    // slip in between the new-slot check and the save. The booking is re-read FOR UPDATE
+    // inside the locks; the status and the assigned person used below come from that fresh
+    // row, never from the read above. A concurrent day move retries once on the row's new
+    // date (§A.2).
     let rescheduleStaffId: string | null = initialBooking.staffId;
 
     try {
-      await this.withLockedBooking(
+      await this.withLockedBookingForMove(
         id,
         initialBooking.providerId,
+        initialBooking.scheduledDate,
         dto.scheduledDate,
         async (booking, manager) => {
           if (!allowedStatuses.includes(booking.status)) {
