@@ -52,7 +52,7 @@ export class Staff {
   @Column({ type: 'timestamptz', nullable: true })
   emailOptOutAt: Date | null;
 
-  /** sha256 of a random token (same pattern as invitations). Not used in B1. */
+  /** Legacy sha256 column, unused since HAI-19 (the unsubscribe token is a stable HMAC now). */
   @Column({ type: 'varchar', length: 64, nullable: true, unique: true })
   emailUnsubscribeTokenHash: string | null;
 

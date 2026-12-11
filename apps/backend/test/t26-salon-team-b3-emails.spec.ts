@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { createHash, randomBytes } from 'crypto';
+import { createHmac } from 'crypto';
 import { BrevoClient } from '@getbrevo/brevo';
 import {
   createTestApp,
@@ -42,6 +42,24 @@ function weekly(openDays: number[], open = '10:00', close = '18:00') {
 const MON_SAT = [1, 2, 3, 4, 5, 6];
 const WED = () => futureDateOnWeekday(3, 7);
 const THU = () => futureDateOnWeekday(4, 8);
+const FRI = () => futureDateOnWeekday(5, 9);
+
+/** HAI-19 Fix 5: the `.ics` UID is per person, so the builder needs a staff id. */
+const STAFF_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+/**
+ * HAI-19 Fix 5: a controllable clock so the `.ics` SEQUENCE (whole seconds since
+ * 2026-01-01T00:00:00Z at build time) strictly increases between two sends in a test.
+ */
+let clockOffsetMs = 0;
+const nativeNow = Date.now.bind(Date);
+const installSequenceClock = () => {
+  clockOffsetMs = 0;
+  jest.spyOn(Date, 'now').mockImplementation(() => nativeNow() + clockOffsetMs);
+};
+const advanceSequenceClock = (ms: number) => {
+  clockOffsetMs += ms;
+};
 
 /**
  * HAI-18: `StaffMailService` does not exist yet (tests first). Loading it lazily keeps the
@@ -77,6 +95,7 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     if (PREV_MODE === undefined) delete process.env.SALON_TEAM_MODE;
     else process.env.SALON_TEAM_MODE = PREV_MODE;
     if (PREV_IDS === undefined) delete process.env.SALON_TEAM_MODE_PROVIDER_IDS;
@@ -208,46 +227,56 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     };
   };
 
-  const sha256 = (raw: string) => createHash('sha256').update(raw).digest('hex');
+  /** HAI-19 Fix 1: the stable unsubscribe token is `<staffId>.<sig>`. */
+  const unsubSignature = (staffId: string, consentMs: number): string =>
+    createHmac('sha256', process.env.JWT_ACCESS_SECRET as string)
+      .update(`staff-unsubscribe|${staffId}|${consentMs}`)
+      .digest('base64url');
+
+  const unsubTokenFor = (staffId: string, consentMs: number): string =>
+    `${staffId}.${unsubSignature(staffId, consentMs)}`;
 
   /**
-   * Gives a staff row an e-mail + consent + a valid unsubscribe token hash without going
-   * through the owner API (which would itself send the info mail). Returns the raw token.
+   * Gives a staff row an e-mail + consent without going through the owner API (which would
+   * itself send the info mail). Returns the stable unsubscribe token for the consent stored.
    */
   const setStaffEmail = async (
     staffId: string,
     email: string,
-    opts: { consent?: boolean; optOut?: boolean } = {},
+    opts: { consent?: boolean; optOut?: boolean; consentAt?: Date } = {},
   ) => {
-    const raw = randomBytes(24).toString('base64url');
+    const consentAt = opts.consent === false ? null : (opts.consentAt ?? new Date());
     await ctx.dataSource.query(
       `UPDATE staff
           SET email = $1, "emailConsentAt" = $2, "emailOptOutAt" = $3,
-              "emailUnsubscribeTokenHash" = $4
-        WHERE id = $5`,
+              "emailUnsubscribeTokenHash" = NULL
+        WHERE id = $4`,
       [
         email,
-        opts.consent === false ? null : new Date().toISOString(),
+        consentAt ? consentAt.toISOString() : null,
         opts.optOut ? new Date().toISOString() : null,
-        sha256(raw),
         staffId,
       ],
     );
-    return raw;
+    return consentAt ? unsubTokenFor(staffId, consentAt.getTime()) : '';
   };
 
+  /** Raw staff row as value-comparable ISO strings (pg returns Date objects for timestamptz). */
   const staffEmailState = async (staffId: string) => {
     const rows = await ctx.dataSource.query(
       `SELECT email, "emailConsentAt" AS consent, "emailOptOutAt" AS optout,
-              "emailUnsubscribeTokenHash" AS hash
+              "emailUnsubscribeTokenHash" AS hash, "updatedAt" AS updated
          FROM staff WHERE id = $1`,
       [staffId],
     );
-    return rows[0] as {
-      email: string | null;
-      consent: string | null;
-      optout: string | null;
-      hash: string | null;
+    const iso = (v: unknown) => (v == null ? null : new Date(v as string | Date).toISOString());
+    const row = rows[0] ?? {};
+    return {
+      email: (row.email ?? null) as string | null,
+      consent: iso(row.consent),
+      optout: iso(row.optout),
+      hash: (row.hash ?? null) as string | null,
+      updated: iso(row.updated),
     };
   };
 
@@ -270,10 +299,32 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
 
   const unsubTokenFrom = (mail: any): string => {
     const hay = `${mail?.headers?.['List-Unsubscribe'] ?? ''}\n${mail?.text ?? ''}\n${mail?.html ?? ''}`;
-    const match = hay.match(/token=([A-Za-z0-9_-]+)/);
+    // HAI-19 Fix 1: the token is `<uuid>.<base64url-signature>` — allow `.` and `-`.
+    const match = hay.match(/token=([A-Za-z0-9._-]+)/);
     expect(match).not.toBeNull();
     return (match as RegExpMatchArray)[1];
   };
+
+  /** HAI-19 Fix 5: the `.ics` SEQUENCE of a captured mail. */
+  const seqOf = (mail: any): number => {
+    const line = icsOf(mail)
+      .split('\r\n')
+      .find((l) => l.startsWith('SEQUENCE:'));
+    expect(line).toBeDefined();
+    return Number((line as string).slice('SEQUENCE:'.length));
+  };
+
+  /** HAI-19 Fix 5: the unfolded `.ics` UID of a captured mail. */
+  const uidOf = (mail: any): string => {
+    const unfolded = icsOf(mail).replace(/\r\n[ ]/g, '');
+    const line = unfolded.split('\r\n').find((l) => l.startsWith('UID:'));
+    expect(line).toBeDefined();
+    return (line as string).slice('UID:'.length);
+  };
+
+  /** HAI-19 Fix 3: the production German date helper. */
+  const germanDate = (iso: string, style: 'short' | 'long'): string =>
+    loadStaffMailModule().formatGermanDate(iso, style);
 
   const setExpiryClock = (bookingId: string, when: Date) =>
     ctx.dataSource.query(
@@ -377,13 +428,6 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     return { ...fx, booking, date };
   };
 
-  /** A second salon/staff member with e-mail + consent, for tests that need an extra one. */
-  const makeStaffFailSafe = async () => {
-    const { staff } = await salonWithTeam(['Anna']);
-    const raw = await setStaffEmail(staff[0].id, 'anna@example.test');
-    return { staffId: staff[0].id, raw };
-  };
-
   // ══════════════════════════ 1. mailer attachments/headers ══════════════════════════
 
   // 1
@@ -441,6 +485,7 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const winter: string = buildIcsEvent({
       bookingId: '11111111-1111-4111-8111-111111111111',
       domain: 'hairconnekt.de',
+      staffId: STAFF_A,
       sequence: 0,
       method: 'REQUEST',
       summary: 'Neuer Termin bei Studio HairConnekt',
@@ -456,7 +501,10 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     expect(winter).toContain('PRODID');
     expect(winter).toContain('METHOD:REQUEST');
     expect(winter).toContain('BEGIN:VEVENT');
-    expect(winter).toContain('UID:11111111-1111-4111-8111-111111111111@hairconnekt.de');
+    // The UID line is longer than 75 octets, so RFC 5545 folding splits it with "\r\n "; unfold first.
+    expect(winter.replace(/\r\n[ ]/g, '')).toContain(
+      `UID:11111111-1111-4111-8111-111111111111-${STAFF_A}@hairconnekt.de`,
+    );
     expect(winter).toContain('DTSTAMP:20260101T000000Z');
     // Winter = CET (UTC+1): 10:00 Berlin === 09:00Z
     expect(winter).toContain('DTSTART:20260115T090000Z');
@@ -472,6 +520,7 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const summer: string = buildIcsEvent({
       bookingId: '22222222-2222-4222-8222-222222222222',
       domain: 'hairconnekt.de',
+      staffId: STAFF_A,
       sequence: 0,
       method: 'REQUEST',
       summary: 'Neuer Termin',
@@ -486,6 +535,7 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const cancelled: string = buildIcsEvent({
       bookingId: '11111111-1111-4111-8111-111111111111',
       domain: 'hairconnekt.de',
+      staffId: STAFF_A,
       sequence: 3,
       method: 'CANCEL',
       summary: 'Termin storniert bei Studio HairConnekt',
@@ -501,6 +551,7 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const escaped: string = buildIcsEvent({
       bookingId: '33333333-3333-4333-8333-333333333333',
       domain: 'hairconnekt.de',
+      staffId: STAFF_A,
       sequence: 0,
       method: 'REQUEST',
       summary: 'Hair, Cut; Style\\Line',
@@ -516,6 +567,7 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const folded: string = buildIcsEvent({
       bookingId: '44444444-4444-4444-8444-444444444444',
       domain: 'hairconnekt.de',
+      staffId: STAFF_A,
       sequence: 0,
       method: 'REQUEST',
       summary: 'A'.repeat(200),
@@ -528,6 +580,29 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     expect(lines.every((l) => Buffer.byteLength(l, 'utf8') <= 75)).toBe(true);
     const summaryStart = lines.findIndex((l) => l.startsWith('SUMMARY:'));
     expect(lines[summaryStart + 1].startsWith(' ')).toBe(true);
+  }));
+
+  // 2b
+  it('2b. formatGermanDate renders a Berlin calendar date in German: short „Fr., 18.12." and long „Freitag, 18. Dezember" (all 7 weekdays, winter and summer)', runTest(async () => {
+    // one week: 14.12.2026 = Monday … 20.12.2026 = Sunday
+    const week: Array<[string, string, string]> = [
+      ['2026-12-14', 'Mo., 14.12.', 'Montag, 14. Dezember'],
+      ['2026-12-15', 'Di., 15.12.', 'Dienstag, 15. Dezember'],
+      ['2026-12-16', 'Mi., 16.12.', 'Mittwoch, 16. Dezember'],
+      ['2026-12-17', 'Do., 17.12.', 'Donnerstag, 17. Dezember'],
+      ['2026-12-18', 'Fr., 18.12.', 'Freitag, 18. Dezember'],
+      ['2026-12-19', 'Sa., 19.12.', 'Samstag, 19. Dezember'],
+      ['2026-12-20', 'So., 20.12.', 'Sonntag, 20. Dezember'],
+    ];
+    for (const [iso, short, long] of week) {
+      expect(germanDate(iso, 'short')).toBe(short);
+      expect(germanDate(iso, 'long')).toBe(long);
+    }
+
+    // a winter and a summer date both resolve on the Berlin calendar day
+    expect(germanDate('2026-12-18', 'long')).toBe('Freitag, 18. Dezember');
+    expect(germanDate('2026-07-15', 'short')).toBe('Mi., 15.07.');
+    expect(germanDate('2026-07-15', 'long')).toBe('Mittwoch, 15. Juli');
   }));
 
   // ══════════════════════════ 3–10. state-sync decision ══════════════════════════
@@ -555,7 +630,8 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     expect(mail.subject).toContain('Neuer Termin');
     const ics = icsOf(mail);
     expect(ics).toContain('METHOD:REQUEST');
-    expect(ics).toContain(`UID:${booking.id}@`);
+    // The UID line exceeds 75 octets and is folded, so read it through the unfolding helper.
+    expect(uidOf(mail)).toContain(`${booking.id}-${staff[0].id}@`);
 
     const rec = await mailRecord(booking.id);
     expect(rec.sid).toBe(staff[0].id);
@@ -620,7 +696,9 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
   // 6
   it('6. a reschedule alone mails nothing; the following accept mails „Termin verschoben" with a higher .ics SEQUENCE', runTest(async () => {
     setMode('on');
+    installSequenceClock();
     const { token, booking, clientToken } = await confirmedAndMailedForAnna();
+    const newSeq = seqOf(lastMailTo('anna@example.test'));
     const newDate = THU();
 
     fakeMailer.clear();
@@ -632,13 +710,14 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     // the record is kept, not cleared — that is what makes the next accept a "moved".
     expect((await mailRecord(booking.id)).sdate).toBe(booking.scheduledDate);
 
+    advanceSequenceClock(5000);
     await accept(token, booking.id).expect(200);
     const mail = lastMailTo('anna@example.test');
     expect(mail).toBeDefined();
     expect(mail.subject).toContain('Termin verschoben');
     const ics = icsOf(mail);
     expect(ics).toContain('METHOD:REQUEST');
-    expect(ics).toContain('SEQUENCE:1');
+    expect(seqOf(mail)).toBeGreaterThan(newSeq);
     // DTSTART is the *new* slot (THU), not the original WED one.
     const dtStart = ics.split('\r\n').find((l) => l.startsWith('DTSTART:'));
     expect(dtStart).toBeDefined();
@@ -809,7 +888,8 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
 
     expect(body).toContain('Test C.'); // client first name + last initial
     expect(body).toContain('Standard Service 1');
-    expect(body).toContain(date);
+    expect(body).toContain(germanDate(date, 'long')); // HAI-19 Fix 3: German long date, not ISO
+    expect(body).toContain('Kund:in');
     expect(body).toContain('11:00');
     expect(body).toContain('12:00'); // 60 min duration, no buffer
     expect(body).toContain('60 Min');
@@ -904,8 +984,10 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const staffId = created.body.id;
     const infoMails = mailsTo('anna@example.test');
     expect(infoMails.length).toBe(1);
-    expect(infoMails[0].subject).toContain('E-Mail');
+    expect(infoMails[0].subject).toContain('eingetragen'); // HAI-19 Fix 3: „Du wurdest bei {Salon} eingetragen"
     const infoBody = `${infoMails[0].text ?? ''}\n${infoMails[0].html ?? ''}`;
+    expect(infoBody).toContain('Teammitglied');
+    expect(infoBody).toContain('Du brauchst kein Konto');
     expect(infoBody).toContain('Gespeichert sind dein Name');
     expect(infoBody.toLowerCase()).toMatch(/bestätigt|verschoben|storniert|neu zugeteilt/);
 
@@ -923,9 +1005,9 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
   }));
 
   // 15
-  it('15. saving e-mail + consent stores only a fresh sha256 token in emailUnsubscribeTokenHash', runTest(async () => {
+  it('15. the unsubscribe token is the stable `<staffId>.<sig>` of the stored consent; no token hash is stored and sending never writes the staff row', runTest(async () => {
     setMode('on');
-    const { token, services } = await salonWithTeam([]);
+    const { token, provider, services, clientUser } = await salonWithTeam([]);
     const schedule = weekly(MON_SAT, '10:00', '18:00');
 
     const created = await createStaffApi(token, {
@@ -937,49 +1019,110 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     }).expect(201);
     const staffId = created.body.id;
 
-    const first = await staffEmailState(staffId);
-    expect(first.hash).toMatch(/^[0-9a-f]{64}$/);
-    // the raw token is never stored: the hash differs from the e-mail and from any plain value
-    expect(first.hash).not.toContain('anna');
+    const state = await staffEmailState(staffId);
+    // HAI-19 Fix 1: the sha256 column is no longer written — only the stable HMAC token is used
+    expect(state.hash).toBeNull();
+    const consentMs = new Date(state.consent as string).getTime();
+    expect(unsubTokenFrom(lastMailTo('anna@example.test'))).toBe(unsubTokenFor(staffId, consentMs));
 
-    const infoMail = lastMailTo('anna@example.test');
-    expect(infoMail).toBeDefined();
-    const tokenInMail = unsubTokenFrom(infoMail);
-    expect(sha256(tokenInMail)).toBe(first.hash);
-
-    // re-confirming issues a fresh random token
+    // sending a booking mail neither rotates the token nor touches the staff row
+    const booking = await directBooking({
+      providerId: provider.id,
+      clientId: clientUser.id,
+      services: [services[0]],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      staffId,
+    });
+    const before = await staffEmailState(staffId);
     fakeMailer.clear();
-    await updateStaffApi(token, staffId, {
+    await accept(token, booking.id).expect(200);
+    expect(unsubTokenFrom(lastMailTo('anna@example.test'))).toBe(unsubTokenFor(staffId, consentMs));
+    const after = await staffEmailState(staffId);
+    expect(after.hash).toBeNull();
+    expect(after.updated).toBe(before.updated); // no staff-row write while sending
+  }));
+
+  // 15b
+  it('15b. the link from the first („Neuer Termin") mail still opts out after a later („Termin verschoben") mail was sent', runTest(async () => {
+    setMode('on');
+    const { token, booking, clientToken, staff } = await confirmedAndMailedForAnna();
+    const firstRaw = unsubTokenFrom(lastMailTo('anna@example.test'));
+
+    // a later mail goes out for the same person — the token must not change
+    await reschedule(clientToken, booking.id, {
+      scheduledDate: THU(),
+      scheduledTime: '14:00',
+    }).expect(200);
+    await accept(token, booking.id).expect(200);
+    expect(lastMailTo('anna@example.test').subject).toContain('Termin verschoben');
+    expect(unsubTokenFrom(lastMailTo('anna@example.test'))).toBe(firstRaw);
+
+    // the link from the FIRST mail still works
+    await unsubscribePost(firstRaw).expect(200);
+    expect((await staffEmailState(staff[0].id)).optout).not.toBeNull();
+  }));
+
+  // 15c
+  it('15c. a tampered signature, an unknown id, or a token from an older consent changes nothing; the current link works', runTest(async () => {
+    setMode('on');
+    const { token, staff } = await salonWithTeam(['Anna']);
+    const oldRaw = await setStaffEmail(staff[0].id, 'anna@example.test', {
+      consentAt: new Date(Date.now() - 3600_000),
+    });
+
+    // new consent via the owner API → emailConsentAt moves, the old link is stale
+    await updateStaffApi(token, staff[0].id, {
       email: 'anna@example.test',
       emailConsent: true,
     }).expect(200);
-    const second = await staffEmailState(staffId);
-    expect(second.hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(second.hash).not.toBe(first.hash);
-    expect(sha256(unsubTokenFrom(lastMailTo('anna@example.test')))).toBe(second.hash);
+    await unsubscribePost(oldRaw).expect(200);
+    expect((await staffEmailState(staff[0].id)).optout).toBeNull();
+
+    const current = unsubTokenFrom(lastMailTo('anna@example.test'));
+    const [staffId, sig] = current.split('.');
+    // tampered signature
+    const flipped = `${sig.slice(0, -1)}${sig.slice(-1) === 'A' ? 'B' : 'A'}`;
+    await unsubscribePost(`${staffId}.${flipped}`).expect(200);
+    expect((await staffEmailState(staff[0].id)).optout).toBeNull();
+    // unknown staff id
+    await unsubscribePost(`11111111-1111-4111-8111-111111111111.${sig}`).expect(200);
+    expect((await staffEmailState(staff[0].id)).optout).toBeNull();
+
+    // the untouched current link still works
+    await unsubscribePost(current).expect(200);
+    expect((await staffEmailState(staff[0].id)).optout).not.toBeNull();
   }));
 
   // 16
-  it('16. GET/POST /staff-email/unsubscribe opt out, answer the same neutral German page, are idempotent, and are throttled (60 s window)', runTest(async () => {
+  it('16. GET only shows a confirm form and changes nothing; POST opts out, answers the neutral German page, is idempotent, and is throttled (60 s window)', runTest(async () => {
     setMode('on');
     const { staff } = await salonWithTeam(['Anna']);
     const raw = await setStaffEmail(staff[0].id, 'anna@example.test');
 
-    const res = await unsubscribeGet(raw).expect(200);
-    expect(res.text).toContain('Termin-E-Mails');
-    expect((await staffEmailState(staff[0].id)).optout).not.toBeNull();
+    // GET must not unsubscribe (mail scanners open links) — it shows a POST form instead
+    const getRes = await unsubscribeGet(raw).expect(200);
+    expect(getRes.text).toContain('Termin-E-Mails');
+    expect(getRes.text).toContain('<form method="post">');
+    expect(getRes.text).toContain('Abmelden');
+    expect((await staffEmailState(staff[0].id)).optout).toBeNull();
 
-    // idempotent
-    await unsubscribeGet(raw).expect(200);
-
-    // unknown token → same neutral page, still 200 (no enumeration)
+    // unknown token → same confirm page, still 200 (no enumeration)
     const unknown = await unsubscribeGet('not-a-real-token-xyz').expect(200);
     expect(unknown.text).toContain('Termin-E-Mails');
 
-    // one-click POST
-    const staff2 = await makeStaffFailSafe();
-    await unsubscribePost(staff2.raw).expect(200);
-    expect((await staffEmailState(staff2.staffId)).optout).not.toBeNull();
+    // POST opts out
+    const postRes = await unsubscribePost(raw).expect(200);
+    expect(postRes.text).toContain('Abgemeldet');
+    const firstOptOut = (await staffEmailState(staff[0].id)).optout;
+    expect(firstOptOut).not.toBeNull();
+
+    // idempotent: a second POST keeps the first timestamp
+    await unsubscribePost(raw).expect(200);
+    expect((await staffEmailState(staff[0].id)).optout).toBe(firstOptOut);
+
+    // unknown token POST → neutral page, still 200
+    await unsubscribePost('not-a-real-token-xyz').expect(200);
 
     // throttled: 30 allowed per IP in the 60 s window, the 31st is 429
     const ip = '198.51.100.250';
@@ -1000,7 +1143,7 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const mail = lastMailTo('anna@example.test');
     const raw = unsubTokenFrom(mail);
 
-    await unsubscribeGet(raw).expect(200);
+    await unsubscribePost(raw).expect(200);
 
     // a new booking for the same person must not mail her
     fakeMailer.clear();
@@ -1019,6 +1162,122 @@ describe('T26: Salon & Barbershop B3 — team e-mails (state-synced new/moved/ca
     const entry = (list.body as any[]).find((s) => s.id === staff[0].id);
     expect(entry).toBeDefined();
     expect(entry.emailStatus).toBe('off');
+  }));
+
+  // 18
+  it('18. reassigning away to a person who cannot be mailed clears the record, so a later cancel mails nobody', runTest(async () => {
+    setMode('on');
+    const { token, clientToken, provider, services, staff, clientUser } = await salonWithTeam();
+    const booking = await directBooking({
+      providerId: provider.id,
+      clientId: clientUser.id,
+      services: [services[0]],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      staffId: staff[0].id,
+    });
+    await setStaffEmail(staff[0].id, 'anna@example.test'); // only Anna can be mailed
+    fakeMailer.clear();
+    await accept(token, booking.id).expect(200);
+    expect(mailsTo('anna@example.test').length).toBe(1);
+    expect((await mailRecord(booking.id)).sid).toBe(staff[0].id);
+
+    fakeMailer.clear();
+    await reassign(token, booking.id, { staffId: staff[1].id }).expect(200);
+    expect(lastMailTo('anna@example.test').subject).toContain('Termin neu zugeteilt');
+
+    // HAI-19 Fix 4.1: the record no longer points at the old person
+    const rec = await mailRecord(booking.id);
+    expect(rec.sid).toBeNull();
+    expect(rec.sdate).toBeNull();
+    expect(rec.stime).toBeNull();
+
+    // a later cancel must not mail the old person again
+    fakeMailer.clear();
+    await cancel(clientToken, booking.id).expect(200);
+    expect(fakeMailer.sentEmails.length).toBe(0);
+  }));
+
+  // 19
+  it('19. the cancel hook acts only on a CANCELLED booking, clears the record after mailing, and a second call sends nothing', runTest(async () => {
+    setMode('on');
+    const { booking, staff, clientToken } = await confirmedAndMailedForAnna();
+
+    // hook on a still-CONFIRMED booking → nothing
+    fakeMailer.clear();
+    await mailService().onBookingCancelled(booking.id);
+    expect(fakeMailer.sentEmails.length).toBe(0);
+    expect((await mailRecord(booking.id)).sid).toBe(staff[0].id);
+
+    // real cancel → one mail, and the record is cleared (HAI-19 Fix 4.2)
+    fakeMailer.clear();
+    await cancel(clientToken, booking.id).expect(200);
+    expect(mailsTo('anna@example.test').length).toBe(1);
+    expect(lastMailTo('anna@example.test').subject).toContain('Termin storniert');
+    const rec = await mailRecord(booking.id);
+    expect(rec.sid).toBeNull();
+    expect(rec.sdate).toBeNull();
+    expect(rec.stime).toBeNull();
+
+    // a second hook call sends nothing
+    fakeMailer.clear();
+    await mailService().onBookingCancelled(booking.id);
+    expect(fakeMailer.sentEmails.length).toBe(0);
+  }));
+
+  // 20
+  it('20. .ics SEQUENCE strictly increases across new → moved → moved', runTest(async () => {
+    setMode('on');
+    installSequenceClock();
+    const { token, booking, clientToken } = await confirmedAndMailedForAnna();
+    const first = lastMailTo('anna@example.test');
+    expect(icsOf(first)).toContain('METHOD:REQUEST');
+    const s1 = seqOf(first);
+
+    advanceSequenceClock(5000);
+    await reschedule(clientToken, booking.id, { scheduledDate: THU(), scheduledTime: '14:00' }).expect(200);
+    await accept(token, booking.id).expect(200);
+    const second = lastMailTo('anna@example.test');
+    expect(second.subject).toContain('Termin verschoben');
+    expect(icsOf(second)).toContain('METHOD:REQUEST');
+    const s2 = seqOf(second);
+
+    advanceSequenceClock(5000);
+    await reschedule(clientToken, booking.id, { scheduledDate: FRI(), scheduledTime: '15:00' }).expect(200);
+    await accept(token, booking.id).expect(200);
+    const third = lastMailTo('anna@example.test');
+    expect(icsOf(third)).toContain('METHOD:REQUEST');
+    const s3 = seqOf(third);
+
+    expect(s2).toBeGreaterThan(s1);
+    expect(s3).toBeGreaterThan(s2);
+  }));
+
+  // 21
+  it("21. .ics UID is per person and Anna's last REQUEST SEQUENCE outranks her CANCEL", runTest(async () => {
+    setMode('on');
+    installSequenceClock();
+    const { token, booking, staff } = await confirmedAndMailedForAnna();
+    const annaFirst = lastMailTo('anna@example.test');
+    expect(icsOf(annaFirst)).toContain('METHOD:REQUEST');
+
+    advanceSequenceClock(5000);
+    await reassign(token, booking.id, { staffId: staff[1].id }).expect(200);
+    const annaCancel = lastMailTo('anna@example.test');
+    const nalaNew = lastMailTo('nala@example.test');
+    expect(icsOf(annaCancel)).toContain('METHOD:CANCEL');
+    expect(icsOf(nalaNew)).toContain('METHOD:REQUEST');
+
+    advanceSequenceClock(5000);
+    await reassign(token, booking.id, { staffId: staff[0].id }).expect(200);
+    const annaAgain = lastMailTo('anna@example.test');
+    expect(icsOf(annaAgain)).toContain('METHOD:REQUEST');
+
+    // one calendar entry per person → Anna's UID is stable across her mails, Nala's differs
+    expect(uidOf(annaFirst)).toBe(uidOf(annaAgain));
+    expect(uidOf(annaAgain)).not.toBe(uidOf(nalaNew));
+    // and Anna's re-request outranks the cancel she received in between
+    expect(seqOf(annaAgain)).toBeGreaterThan(seqOf(annaCancel));
   }));
 
   // ══════════════════════════════ gating ══════════════════════════════
