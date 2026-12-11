@@ -118,11 +118,23 @@ export class AppointmentSchedulerService {
           reason = 'Automatisch storniert: Anbieter hat nicht rechtzeitig bestätigt';
         }
 
-        booking.status = BookingStatus.CANCELLED;
-        booking.cancelledBy = CancelledBy.SYSTEM;
-        booking.cancellationReason = reason;
-        booking.cancelledAt = new Date();
-        await this.bookingRepo.save(booking);
+        // HAI-15 Fix 1: only cancel the row while it is still PENDING. If the owner
+        // accepted (or the booking otherwise moved on) between the read above and this
+        // write, the update matches no row and we must not push an "expired" notice.
+        const updateResult = await this.bookingRepo
+          .createQueryBuilder()
+          .update(Booking)
+          .set({
+            status: BookingStatus.CANCELLED,
+            cancelledBy: CancelledBy.SYSTEM,
+            cancellationReason: reason,
+            cancelledAt: new Date(),
+          })
+          .where('id = :id', { id: booking.id })
+          .andWhere('status = :status', { status: BookingStatus.PENDING })
+          .execute();
+
+        if (updateResult.affected !== 1) continue;
         cancelled++;
 
         if (isTeam) {

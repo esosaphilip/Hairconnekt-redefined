@@ -1592,22 +1592,34 @@ export class BookingsService {
       });
     }
 
-    if (
-      booking.status !== BookingStatus.PENDING &&
-      booking.status !== BookingStatus.CONFIRMED
-    ) {
-      throw new ConflictException('Diese Buchung kann nicht umgeplant werden.');
-    }
-
     const serviceIds = (booking.services ?? []).map((s) => s.id);
     const bufferMin = booking.provider?.bufferMinutes ?? 0;
     const serviceDurationMin = this.sumServiceDurationMin(booking.services ?? []);
     const newStaffId = dto.staffId.toLowerCase();
     const newStaffName = await this.staffService.getStaffDisplayName(newStaffId);
 
+    // HAI-15 Fix 4: re-read the booking INSIDE the lock and check the status there — a
+    // concurrent cancel could land between the read above and the lock. If the booking
+    // already belongs to the requested person there is nothing to do: no write, no push.
+    let changed = false;
+
     try {
       await this.runWithProviderDayLock(booking.providerId, booking.scheduledDate, async (manager) => {
         const repo = manager.getRepository(Booking);
+
+        const row = await repo.findOne({ where: { id } });
+        if (!row) throw new NotFoundException('Booking not found');
+
+        if (
+          row.status !== BookingStatus.PENDING &&
+          row.status !== BookingStatus.CONFIRMED
+        ) {
+          throw new ConflictException('Diese Buchung kann nicht umgeplant werden.');
+        }
+
+        if (row.staffId === newStaffId) {
+          return;
+        }
 
         const check = await this.staffService.isStaffFreeForBooking(
           booking.providerId,
@@ -1627,10 +1639,9 @@ export class BookingsService {
         }
         if (!check.free) throw new StaffNotAvailableException(newStaffId);
 
-        const row = await repo.findOne({ where: { id } });
-        if (!row) throw new NotFoundException('Booking not found');
         row.staffId = newStaffId;
         await repo.save(row);
+        changed = true;
       });
     } catch (err) {
       if (err instanceof StaffNotAvailableException) {
@@ -1646,9 +1657,10 @@ export class BookingsService {
     }
 
     // Rule 3 push (spec 1.0.7 §2): only when the client cares — confirmed, or the client
-    // had chosen a person themselves.
+    // had chosen a person themselves. HAI-15 Fix 4: never push when nothing changed.
     const shouldPush =
-      booking.status === BookingStatus.CONFIRMED || booking.requestedStaffId != null;
+      changed &&
+      (booking.status === BookingStatus.CONFIRMED || booking.requestedStaffId != null);
     if (shouldPush && newStaffName) {
       try {
         await this.notificationsService.sendToUser({
@@ -1676,6 +1688,11 @@ export class BookingsService {
    * HAI-14 (`POST /providers/me/bookings/complete`): complete many of the owner's
    * bookings in one call. Every id gets its own result so one bad id never stops the
    * others. Usable by classic providers too (same rule as the single complete).
+   *
+   * HAI-15 Fix 2: reuse the single-complete path so every side effect (the client
+   * `booking_completed` push, status transitions, etc.) is identical. Errors are
+   * mapped per id: not found / not the actor's booking → `NOT_FOUND`, wrong status →
+   * `INVALID_STATUS`, anything else → `ERROR` (logged).
    */
   async bulkCompleteBookings(user: any, dto: BulkCompleteBookingsDto) {
     const actor = this.access.ensureAuthenticatedActor(user);
@@ -1684,23 +1701,27 @@ export class BookingsService {
 
     const results: Array<
       | { bookingId: string; result: 'completed' }
-      | { bookingId: string; error: 'NOT_FOUND' | 'INVALID_STATUS' }
+      | { bookingId: string; error: 'NOT_FOUND' | 'INVALID_STATUS' | 'ERROR' }
     > = [];
 
     for (const bookingId of dto.bookingIds) {
-      const booking = await this.bookingRepo.findOne({ where: { id: bookingId } });
-      if (!booking || booking.providerId !== provider.id) {
-        results.push({ bookingId, error: 'NOT_FOUND' });
-        continue;
+      try {
+        await this.completeBooking(bookingId, user);
+        results.push({ bookingId, result: 'completed' });
+      } catch (e) {
+        if (e instanceof NotFoundException || e instanceof ForbiddenException) {
+          results.push({ bookingId, error: 'NOT_FOUND' });
+        } else if (e instanceof BadRequestException) {
+          results.push({ bookingId, error: 'INVALID_STATUS' });
+        } else {
+          this.logger.error(
+            `Bulk complete failed for booking ${bookingId}: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          );
+          results.push({ bookingId, error: 'ERROR' });
+        }
       }
-      if (booking.status !== BookingStatus.IN_PROGRESS) {
-        results.push({ bookingId, error: 'INVALID_STATUS' });
-        continue;
-      }
-
-      booking.status = BookingStatus.COMPLETED;
-      await this.bookingRepo.save(booking);
-      results.push({ bookingId, result: 'completed' });
     }
 
     return { results };

@@ -17,11 +17,12 @@ import { Service } from '../src/entities/service.entity';
 import { Staff } from '../src/entities/staff.entity';
 import { StaffSchedule } from '../src/entities/staff-schedule.entity';
 import { TimeBlock } from '../src/entities/time-block.entity';
-import { Booking, BookingStatus } from '../src/entities/booking.entity';
+import { Booking, BookingStatus, CancelledBy } from '../src/entities/booking.entity';
 import { Notification } from '../src/entities/notification.entity';
 import { BookingsService } from '../src/bookings/bookings.service';
 import { AppointmentSchedulerService } from '../src/bookings/appointment-scheduler.service';
 import { StaffService } from '../src/providers/staff.service';
+import { NotificationsService } from '../src/notifications/notifications.service';
 import { getBerlinToday, getBerlinNowMinutes } from '../src/common/utils/berlin-time.util';
 
 /** Deterministic, collision-free booking numbers (same pattern as t24). */
@@ -1152,5 +1153,182 @@ describe('T25: Salon & Barbershop B2b — accept, reassign, staff-aware reschedu
     } finally {
       bookingsService.dataSource = originalDataSource;
     }
+  }));
+
+  // ══════════════════ HAI-15 REVIEW FIXES (added in t25) ═══════════════════
+
+  // 25 — Fix 1: expiry must never overwrite an acceptance.
+  it('25. HAI-15 fix 1: the expiry job never overwrites a booking accepted after the candidate list was read', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna']);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: addDaysLocal(getBerlinToday(), 3), scheduledTime: '11:00', staffId: staff[0].id,
+    });
+    await setCreatedAt(booking.id, new Date(Date.now() - 25 * 60 * 60 * 1000));
+
+    // The job's candidate list is read while the booking is still PENDING.
+    const stalePending = await ctx.dataSource.getRepository(Booking).findOneByOrFail({ id: booking.id });
+    expect(stalePending.status).toBe(BookingStatus.PENDING);
+
+    // The owner accepts it before the job's write step.
+    await accept(token, booking.id).expect(200);
+    expect((await bookingRow(booking.id)).status).toBe(BookingStatus.CONFIRMED);
+
+    const beforeJob = (await clientNotifications(clientUser.id)).length;
+
+    const scheduler = ctx.module.get(AppointmentSchedulerService);
+    const schedulerRepo = (scheduler as any).bookingRepo as {
+      find: (...args: any[]) => Promise<Booking[]>;
+    };
+    const findSpy = jest
+      .spyOn(schedulerRepo, 'find')
+      .mockResolvedValueOnce([stalePending] as Booking[]);
+    try {
+      await scheduler.autoCancelOverduePendingAppointments();
+    } finally {
+      findSpy.mockRestore();
+    }
+
+    // The acceptance survives and the client receives no "expired" push.
+    expect((await bookingRow(booking.id)).status).toBe(BookingStatus.CONFIRMED);
+    expect((await clientNotifications(clientUser.id)).length).toBe(beforeJob);
+  }));
+
+  // 26 — Fix 2: bulk complete reuses the single complete incl. its client push.
+  it('26. HAI-15 fix 2: bulk complete reuses single complete and pushes for each completed booking', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna', 'Nala']);
+    const date = WED();
+
+    const b1 = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '11:00', status: BookingStatus.IN_PROGRESS, staffId: staff[0].id,
+    });
+    const b2 = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '13:00', status: BookingStatus.IN_PROGRESS, staffId: staff[1].id,
+    });
+    const confirmed = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: date, scheduledTime: '15:00', status: BookingStatus.CONFIRMED, staffId: staff[0].id,
+    });
+    const other = await createTestProvider(ctx.dataSource);
+    const foreign = await directBooking({
+      providerId: other.provider.id, clientId: clientUser.id, services: [other.services[0]],
+      scheduledDate: date, scheduledTime: '16:00', status: BookingStatus.IN_PROGRESS, staffId: null,
+    });
+
+    const notifications = ctx.module.get(NotificationsService);
+    const sendSpy = jest.spyOn(notifications, 'sendToUser');
+    let results: Array<Record<string, unknown>> = [];
+    let sentTypes: string[] = [];
+    try {
+      const res = await bulkComplete(token, [b1.id, b2.id, confirmed.id, foreign.id]).expect(200);
+      results = res.body.results as Array<Record<string, unknown>>;
+      sentTypes = sendSpy.mock.calls.map((c) => (c[0] as { type: string }).type);
+    } finally {
+      sendSpy.mockRestore();
+    }
+
+    const byId = (id: string) => results.find((r) => r.bookingId === id);
+    expect(byId(b1.id)?.result).toBe('completed');
+    expect(byId(b2.id)?.result).toBe('completed');
+    expect(byId(confirmed.id)?.error).toBe('INVALID_STATUS');
+    expect(byId(foreign.id)?.error).toBe('NOT_FOUND');
+
+    expect((await bookingRow(b1.id)).status).toBe(BookingStatus.COMPLETED);
+    expect((await bookingRow(b2.id)).status).toBe(BookingStatus.COMPLETED);
+    expect((await bookingRow(confirmed.id)).status).toBe(BookingStatus.CONFIRMED);
+    expect((await bookingRow(foreign.id)).status).toBe(BookingStatus.IN_PROGRESS);
+
+    // The single complete sends one booking_completed push per completed booking.
+    expect(sentTypes.filter((t) => t === 'booking_completed')).toHaveLength(2);
+  }));
+
+  // 27 — Fix 4: reassign to the current person is a no-op.
+  it('27. HAI-15 fix 4: reassigning to the current person does not push the client', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna', 'Nala']);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: WED(), scheduledTime: '11:00', status: BookingStatus.CONFIRMED, staffId: staff[0].id,
+    });
+
+    const notifications = ctx.module.get(NotificationsService);
+    const sendSpy = jest.spyOn(notifications, 'sendToUser');
+    let sentTypes: string[] = [];
+    try {
+      const res = await reassign(token, booking.id, { staffId: staff[0].id }).expect(200);
+      expect(res.body.staff.id).toBe(staff[0].id);
+      sentTypes = sendSpy.mock.calls.map((c) => (c[0] as { type: string }).type);
+    } finally {
+      sendSpy.mockRestore();
+    }
+
+    expect(sentTypes).toHaveLength(0);
+    expect((await bookingRow(booking.id)).staffId).toBe(staff[0].id);
+  }));
+
+  // 28 — Fix 4: status is checked inside the lock.
+  it('28. HAI-15 fix 4: a booking cancelled right before the lock gives 409 and is not reassigned', runTest(async () => {
+    setMode('on');
+    const { token, provider, services, staff, clientUser } = await salonWithTeam(['Anna', 'Nala']);
+    const booking = await directBooking({
+      providerId: provider.id, clientId: clientUser.id, services: [services[0]],
+      scheduledDate: WED(), scheduledTime: '11:00', status: BookingStatus.CONFIRMED, staffId: staff[0].id,
+    });
+
+    const bookingsService = ctx.module.get(BookingsService) as any;
+    const realLock = bookingsService.runWithProviderDayLock.bind(bookingsService);
+    const lockSpy = jest
+      .spyOn(bookingsService, 'runWithProviderDayLock')
+      .mockImplementation(async (providerId: string, date: string, work: any) => {
+        // Another request cancels the booking after the outer read but before the lock.
+        await ctx.dataSource
+          .getRepository(Booking)
+          .update(booking.id, {
+            status: BookingStatus.CANCELLED,
+            cancelledBy: CancelledBy.CLIENT,
+            cancelledAt: new Date(),
+          });
+        return realLock(providerId, date, work);
+      });
+    try {
+      await reassign(token, booking.id, { staffId: staff[1].id }).expect(409);
+    } finally {
+      lockSpy.mockRestore();
+    }
+
+    const row = await bookingRow(booking.id);
+    expect(row.status).toBe(BookingStatus.CANCELLED);
+    expect(row.staffId).toBe(staff[0].id);
+  }));
+
+  // 29 — Fix 3: the owner booking routes throttle per user.
+  it('29. HAI-15 fix 3: the owner booking routes throttle per user via UserThrottlerGuard', runTest(async () => {
+    setMode('on');
+    const { token } = await salonWithTeam(['Anna']);
+
+    // Same user, a burst of distinct client IPs. The global IP-based ThrottlerGuard never
+    // sees more than one hit per IP, so any 429 must come from the per-user guard. The
+    // burst is sent concurrently so the hits land inside one @Throttle window (a
+    // sequential loop could never fill a single window). The target id is unknown so each
+    // request is cheap and the burst stays short.
+    const agent = request.agent(ctx.app.getHttpServer());
+    const responses = await Promise.all(
+      Array.from({ length: 60 }, (_, i) =>
+        agent
+          .post('/api/v1/providers/me/bookings/complete')
+          .set('Authorization', `Bearer ${token}`)
+          .set('X-Forwarded-For', `198.51.100.${i + 1}`)
+          .send({ bookingIds: ['00000000-0000-4000-8000-000000000000'] }),
+      ),
+    );
+    const statuses = responses.map((r) => r.status);
+
+    // Exceeding the route's limit (30) returns 429 for the overflow.
+    expect(statuses.filter((s) => s === 429).length).toBeGreaterThan(0);
+    expect(statuses.every((s) => s === 200 || s === 429)).toBe(true);
   }));
 });

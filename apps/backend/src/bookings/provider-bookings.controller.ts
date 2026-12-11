@@ -15,6 +15,7 @@ import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { EmailVerifiedGuard } from '../auth/guards/email-verified.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
+import { UserThrottlerGuard } from '../auth/guards/user-throttler.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from '../entities/user.entity';
 import { BookingsService } from './bookings.service';
@@ -34,7 +35,7 @@ export class ProviderBookingsController {
 
   @Post('complete')
   @HttpCode(HttpStatus.OK)
-  @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard)
+  @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
   @Throttle({ default: { limit: 30, ttl: 60 } })
   async bulkComplete(@Request() req: AuthRequest, @Body() dto: BulkCompleteBookingsDto) {
@@ -42,7 +43,7 @@ export class ProviderBookingsController {
   }
 
   @Patch(':id/staff')
-  @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard)
+  @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
   @Throttle({ default: { limit: 30, ttl: 60 } })
   async reassignStaff(
