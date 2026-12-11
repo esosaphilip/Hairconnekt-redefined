@@ -22,7 +22,10 @@ export function staffHoursLockKey(providerId: string): string {
  * (`acquireProviderDayXactLock`) and `createAbsence` must both take exactly this key, so an
  * absence and a booking for the same provider and day can never run at the same time. Do
  * not hand-write the `${providerId}|${date}` string anywhere else.
+ *
+ * HAI-14 Fix 23: the provider id is lower-cased so an upper-case spelling takes the exact
+ * same lock as the lower-case one (UUIDs are case-insensitive, advisory lock keys are not).
  */
 export function providerDayLockKey(providerId: string, date: string): string {
-  return `${providerId}|${date}`;
+  return `${providerId.toLowerCase()}|${date}`;
 }

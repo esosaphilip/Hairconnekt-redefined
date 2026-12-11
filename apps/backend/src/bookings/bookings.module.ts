@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { BookingsController } from './bookings.controller';
+import { ProviderBookingsController } from './provider-bookings.controller';
 import { BookingsService } from './bookings.service';
 import { AppointmentSchedulerService } from './appointment-scheduler.service';
 import { Booking } from '../entities/booking.entity';
@@ -31,7 +32,7 @@ import { ProvidersModule } from '../providers/providers.module';
     AuthorizationModule,
     ProvidersModule,
   ],
-  controllers: [BookingsController],
+  controllers: [BookingsController, ProviderBookingsController],
   providers: [BookingsService, AppointmentSchedulerService],
   exports: [BookingsService],
 })

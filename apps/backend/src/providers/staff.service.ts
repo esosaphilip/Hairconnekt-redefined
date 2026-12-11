@@ -854,12 +854,15 @@ export class StaffService {
    * Loads every team member + their hours, blocks and active bookings for one day.
    * `staffId`-less bookings are attributed to the owner entry if the provider has
    * one (spec: the owner is the default person), otherwise to every candidate.
+   * HAI-14: `excludeBookingId` drops one booking from the picture, so accept/reassign/
+   * reschedule can ask "is this person free when the booking itself is ignored".
    */
   private async loadTeamDayContext(
     provider: Provider,
     dateStr: string,
     serviceIds: string[] | undefined,
     repos: StaffRepos,
+    excludeBookingId?: string,
   ): Promise<TeamDayContext> {
     const dayOfWeek = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
     const bufferMin = provider.bufferMinutes ?? 0;
@@ -916,7 +919,7 @@ export class StaffService {
       BookingStatus.CONFIRMED,
       BookingStatus.IN_PROGRESS,
     ];
-    const bookings = await repos.booking
+    const bookingsQuery = repos.booking
       .createQueryBuilder('booking')
       .leftJoinAndSelect('booking.services', 'service')
       .select([
@@ -928,8 +931,11 @@ export class StaffService {
       ])
       .where('booking.providerId = :providerId', { providerId: provider.id })
       .andWhere('booking.scheduledDate = :date', { date: dateStr })
-      .andWhere('booking.status IN (:...statuses)', { statuses: activeStatuses })
-      .getMany();
+      .andWhere('booking.status IN (:...statuses)', { statuses: activeStatuses });
+    if (excludeBookingId) {
+      bookingsQuery.andWhere('booking.id != :excludeBookingId', { excludeBookingId });
+    }
+    const bookings = await bookingsQuery.getMany();
 
     const ownerId = staffList.find((s) => s.isOwner)?.id ?? null;
 
@@ -1274,6 +1280,103 @@ export class StaffService {
     }
 
     return { teamMode: true, staffId: candidates[0].id, requestedStaffId: null };
+  }
+
+  /**
+   * HAI-14: the ONE "is person X free for booking B at date/time T (excluding B)" rule,
+   * shared by accept, reassign and staff-aware reschedule so all three agree. Reads through
+   * the caller's manager (the route's own transaction/lock) when one is given.
+   */
+  async isStaffFreeForBooking(
+    providerId: string,
+    scheduledDate: string,
+    scheduledTime: string,
+    serviceIds: string[],
+    requestDurationMin: number,
+    bufferMin: number,
+    staffId: string,
+    excludeBookingId: string,
+    manager?: EntityManager,
+  ): Promise<{ teamMode: boolean; eligible: boolean; free: boolean }> {
+    const repos = this.reposFor(manager);
+    const provider = manager
+      ? await manager.getRepository(Provider).findOne({ where: { id: providerId } })
+      : await this.providerRepo.findOne({ where: { id: providerId } });
+    if (!provider || !(await this.isTeamModeProvider(provider, repos))) {
+      return { teamMode: false, eligible: false, free: false };
+    }
+
+    const ctx = await this.loadTeamDayContext(
+      provider,
+      scheduledDate,
+      serviceIds,
+      repos,
+      excludeBookingId,
+    );
+    const person = ctx.people.find((p) => p.id === staffId);
+    const eligible =
+      !!person && person.isBookable && serviceIds.every((id) => person.serviceIds.has(id));
+    const free =
+      eligible &&
+      this.personFreeAt(
+        person as TeamPersonState,
+        this.toMinutes(scheduledTime) as number,
+        requestDurationMin,
+        bufferMin,
+      );
+    return { teamMode: true, eligible, free };
+  }
+
+  /**
+   * HAI-14: auto-pick (spec 1.0.7 §2 rule 3 — fewest bookings → fewest booked minutes →
+   * owner last → sortOrder → createdAt) among the people free for an EXISTING booking,
+   * ignoring that booking. `staffId: null` when nobody is free.
+   */
+  async pickFreeStaffForBooking(
+    providerId: string,
+    scheduledDate: string,
+    scheduledTime: string,
+    serviceIds: string[],
+    requestDurationMin: number,
+    bufferMin: number,
+    excludeBookingId: string,
+    manager?: EntityManager,
+  ): Promise<{ teamMode: boolean; staffId: string | null }> {
+    const repos = this.reposFor(manager);
+    const provider = manager
+      ? await manager.getRepository(Provider).findOne({ where: { id: providerId } })
+      : await this.providerRepo.findOne({ where: { id: providerId } });
+    if (!provider || !(await this.isTeamModeProvider(provider, repos))) {
+      return { teamMode: false, staffId: null };
+    }
+
+    const startMinutes = this.toMinutes(scheduledTime) as number;
+    const ctx = await this.loadTeamDayContext(
+      provider,
+      scheduledDate,
+      serviceIds,
+      repos,
+      excludeBookingId,
+    );
+    const candidates = ctx.people
+      .filter((p) => p.isBookable && serviceIds.every((id) => p.serviceIds.has(id)))
+      .filter((p) => this.personFreeAt(p, startMinutes, requestDurationMin, bufferMin));
+    candidates.sort(
+      (a, b) =>
+        a.bookedCount - b.bookedCount ||
+        a.bookedMinutes - b.bookedMinutes ||
+        Number(a.isOwner) - Number(b.isOwner) ||
+        a.sortOrder - b.sortOrder ||
+        a.createdAt.getTime() - b.createdAt.getTime(),
+    );
+
+    return { teamMode: true, staffId: candidates.length ? candidates[0].id : null };
+  }
+
+  /** HAI-14: the display name used by the "Dein Termin ist jetzt bei {Name}." push. */
+  async getStaffDisplayName(staffId: string): Promise<string | null> {
+    const staff = await this.staffRepo.findOne({ where: { id: staffId } });
+    return staff?.displayName ?? null;
   }
 
   private workingDaysLabel(days: number[]): string {
