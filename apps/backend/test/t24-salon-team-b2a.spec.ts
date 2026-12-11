@@ -248,6 +248,13 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
   const slotAt = (slots: Array<{ time: string; available: boolean }>, time: string) =>
     slots.find((s) => s.time === time);
 
+  /**
+   * HAI-14 (rule 21): clients no longer receive the raw `staffId`, so the auto-picked /
+   * assigned person is verified on the stored booking row.
+   */
+  const bookingRow = (id: string) =>
+    ctx.dataSource.getRepository(Booking).findOneByOrFail({ id });
+
   // ═══════════════════════════ CLASSIC MODE ═══════════════════════════════
 
   // 1
@@ -637,7 +644,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       scheduledTime: '15:00',
       isMobile: false,
     }).expect(201);
-    expect(res.body.booking.staffId).toBe(free.id);
+    expect((await bookingRow(res.body.booking.id)).staffId).toBe(free.id);
   }));
 
   it('15b. auto-pick: fewest booked minutes that day wins', runTest(async () => {
@@ -661,7 +668,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       scheduledTime: '15:00',
       isMobile: false,
     }).expect(201);
-    expect(res.body.booking.staffId).toBe(shortDay.id);
+    expect((await bookingRow(res.body.booking.id)).staffId).toBe(shortDay.id);
   }));
 
   it('15c. auto-pick: owner is chosen last', runTest(async () => {
@@ -679,8 +686,9 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       scheduledTime: '15:00',
       isMobile: false,
     }).expect(201);
-    expect(res.body.booking.staffId).toBe(member.id);
-    expect(res.body.booking.staffId).not.toBe(owner.id);
+    const row = await bookingRow(res.body.booking.id);
+    expect(row.staffId).toBe(member.id);
+    expect(row.staffId).not.toBe(owner.id);
   }));
 
   it('15d. auto-pick: lower sortOrder wins', runTest(async () => {
@@ -698,7 +706,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       scheduledTime: '15:00',
       isMobile: false,
     }).expect(201);
-    expect(res.body.booking.staffId).toBe(low.id);
+    expect((await bookingRow(res.body.booking.id)).staffId).toBe(low.id);
   }));
 
   it('15e. auto-pick: earlier createdAt wins', runTest(async () => {
@@ -717,7 +725,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       scheduledTime: '15:00',
       isMobile: false,
     }).expect(201);
-    expect(res.body.booking.staffId).toBe(first.id);
+    expect((await bookingRow(res.body.booking.id)).staffId).toBe(first.id);
   }));
 
   // 16
@@ -825,7 +833,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       isMobile: false,
       staffId: anna.id,
     }).expect(201);
-    expect(viaHttp.body.booking.staffId).toBe(anna.id);
+    expect((await bookingRow(viaHttp.body.booking.id)).staffId).toBe(anna.id);
 
     // Fallback path — force `dataSource` undefined and call the service directly.
     const bookingsService = ctx.module.get(BookingsService);
@@ -840,7 +848,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
         isMobile: false,
         staffId: anna.id,
       } as any);
-      expect(fallback.booking.staffId).toBe(anna.id);
+      expect((await bookingRow(fallback.booking.id)).staffId).toBe(anna.id);
 
       // Same conflict on the fallback path.
       await expect(
@@ -1261,7 +1269,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
 
     // Auto-pick at 10:00 must never choose Anna; only Nala is within her shift.
     const auto = await postBooking(token, { ...base, scheduledTime: '10:00' }).expect(201);
-    expect(auto.body.booking.staffId).toBe(nala.id);
+    expect((await bookingRow(auto.body.booking.id)).staffId).toBe(nala.id);
 
     // 12:00 is inside Anna's shift → still valid.
     const midday = await postBooking(token, {
@@ -1269,7 +1277,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       scheduledTime: '12:00',
       staffId: anna.id,
     }).expect(201);
-    expect(midday.body.booking.staffId).toBe(anna.id);
+    expect((await bookingRow(midday.body.booking.id)).staffId).toBe(anna.id);
   }));
 
   // 32 — Fix 2: a `staffId` no longer bypasses the eligibility filter.
@@ -1403,7 +1411,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     expect(taken.body.errorCode).toBe('SLOT_TAKEN');
 
     const auto = await postBooking(clientToken, base).expect(201);
-    expect(auto.body.booking.staffId).toBe(nala.id);
+    expect((await bookingRow(auto.body.booking.id)).staffId).toBe(nala.id);
   }));
 
   // 35 — Fix 4: a unique-index clash on the slot is a 409, not a 500.
@@ -1521,12 +1529,12 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     };
 
     const first = await postBooking(token, { ...base, staffId: anna.id }).expect(201);
-    expect(first.body.booking.staffId).toBe(anna.id);
+    expect((await bookingRow(first.body.booking.id)).staffId).toBe(anna.id);
 
     // Same client, slot and services but a different person → a new booking, not Anna's.
     const other = await postBooking(token, { ...base, staffId: nala.id }).expect(201);
     expect(other.body.booking.id).not.toBe(first.body.booking.id);
-    expect(other.body.booking.staffId).toBe(nala.id);
+    expect((await bookingRow(other.body.booking.id)).staffId).toBe(nala.id);
 
     // The identical Anna request replays the very same booking.
     const replay = await postBooking(token, { ...base, staffId: anna.id }).expect(201);

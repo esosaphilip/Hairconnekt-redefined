@@ -3,7 +3,13 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Booking, BookingStatus, CancelledBy } from '../entities/booking.entity';
+import { Provider } from '../entities/provider.entity';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
+import { StaffService } from '../providers/staff.service';
+import { NotificationsService } from '../notifications/notifications.service';
+
+/** HAI-14: a team request that is not confirmed within this window expires. */
+const TEAM_REQUEST_EXPIRY_MS = 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class AppointmentSchedulerService {
@@ -12,6 +18,10 @@ export class AppointmentSchedulerService {
   constructor(
     @InjectRepository(Booking)
     private readonly bookingRepo: Repository<Booking>,
+    @InjectRepository(Provider)
+    private readonly providerRepo: Repository<Provider>,
+    private readonly staffService: StaffService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
@@ -55,38 +65,93 @@ export class AppointmentSchedulerService {
   async autoCancelOverduePendingAppointments(): Promise<void> {
     try {
       const now = new Date();
-      const thirtyMinutesAgo = new Date(now.getTime() - 30 * 60 * 1000);
+      const nowMs = now.getTime();
+
+      // Classic rule: the provider did not confirm 30 minutes after the start.
+      const thirtyMinutesAgo = new Date(nowMs - 30 * 60 * 1000);
       const graceDateStr = getBerlinToday(thirtyMinutesAgo);
       const graceMins = getBerlinNowMinutes(thirtyMinutesAgo);
       const graceHour = Math.floor(graceMins / 60).toString().padStart(2, '0');
       const graceMin = (graceMins % 60).toString().padStart(2, '0');
       const graceTime = `${graceHour}:${graceMin}`;
 
-      const overduePending = await this.bookingRepo
-        .createQueryBuilder('booking')
-        .where('booking.status = :status', { status: BookingStatus.PENDING })
-        .andWhere(
-          '(booking.scheduledDate < :graceDate OR (booking.scheduledDate = :graceDate AND booking.scheduledTime <= :graceTime))',
-          { graceDate: graceDateStr, graceTime },
-        )
-        .getMany();
+      // Team rule: the request expires at the earlier of creation + 24 h or the start.
+      const todayDate = getBerlinToday(now);
+      const nowMins = getBerlinNowMinutes(now);
+      const currentHour = Math.floor(nowMins / 60).toString().padStart(2, '0');
+      const currentMinute = (nowMins % 60).toString().padStart(2, '0');
+      const currentTime = `${currentHour}:${currentMinute}`;
 
-      if (overduePending.length === 0) return;
+      const pending = await this.bookingRepo.find({
+        where: { status: BookingStatus.PENDING },
+      });
+      if (pending.length === 0) return;
 
-      const ids = overduePending.map((b) => b.id);
-      await this.bookingRepo
-        .createQueryBuilder()
-        .update(Booking)
-        .set({
-          status: BookingStatus.CANCELLED,
-          cancelledBy: CancelledBy.SYSTEM,
-          cancellationReason: 'Automatisch storniert: Anbieter hat nicht rechtzeitig bestätigt',
-          cancelledAt: new Date(),
-        })
-        .whereInIds(ids)
-        .execute();
+      const startPassed = (booking: Booking, date: string, time: string) =>
+        booking.scheduledDate < date ||
+        (booking.scheduledDate === date && booking.scheduledTime <= time);
 
-      this.logger.log(`Auto-cancelled ${ids.length} overdue pending booking(s)`);
+      // Resolve team mode once per provider (spec 1.0.7 §0.1).
+      const teamByProvider = new Map<string, boolean>();
+      for (const providerId of new Set(pending.map((b) => b.providerId))) {
+        const provider = await this.providerRepo.findOne({ where: { id: providerId } });
+        teamByProvider.set(
+          providerId,
+          provider ? await this.staffService.isTeamModeProvider(provider) : false,
+        );
+      }
+
+      let cancelled = 0;
+      for (const booking of pending) {
+        const isTeam = teamByProvider.get(booking.providerId) ?? false;
+        let reason: string;
+
+        if (isTeam) {
+          const createdMs = new Date(booking.createdAt).getTime();
+          const expired =
+            nowMs >= createdMs + TEAM_REQUEST_EXPIRY_MS ||
+            startPassed(booking, todayDate, currentTime);
+          if (!expired) continue;
+          reason = 'Automatisch storniert: Terminanfrage abgelaufen';
+        } else {
+          if (!startPassed(booking, graceDateStr, graceTime)) continue;
+          reason = 'Automatisch storniert: Anbieter hat nicht rechtzeitig bestätigt';
+        }
+
+        booking.status = BookingStatus.CANCELLED;
+        booking.cancelledBy = CancelledBy.SYSTEM;
+        booking.cancellationReason = reason;
+        booking.cancelledAt = new Date();
+        await this.bookingRepo.save(booking);
+        cancelled++;
+
+        if (isTeam) {
+          try {
+            await this.notificationsService.sendToUser({
+              userId: booking.clientId,
+              type: 'booking_expired',
+              titleDe: 'Terminanfrage abgelaufen',
+              titleEn: 'Booking request expired',
+              bodyDe: `Deine Terminanfrage für den ${booking.scheduledDate} um ${booking.scheduledTime} ist abgelaufen.`,
+              bodyEn: `Your booking request for ${booking.scheduledDate} at ${booking.scheduledTime} has expired.`,
+              data: {
+                screen: `/(client)/appointments/${booking.id}`,
+                bookingId: booking.id,
+              },
+            });
+          } catch (err) {
+            this.logger.error(
+              `Notification dispatch failed for expired booking ${booking.id}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        }
+      }
+
+      if (cancelled > 0) {
+        this.logger.log(`Auto-cancelled ${cancelled} overdue pending booking(s)`);
+      }
     } catch (error) {
       this.logger.error('Error in autoCancelOverduePendingAppointments', error as any);
     }

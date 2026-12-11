@@ -8,6 +8,7 @@ import { BookingsService } from './bookings.service';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { RescheduleBookingDto } from './dto/reschedule-booking.dto';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
+import { AcceptBookingDto } from './dto/accept-booking.dto';
 import { GetBookingsQueryDto } from './dto/get-bookings-query.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { EmailVerifiedGuard } from '../auth/guards/email-verified.guard';
@@ -81,8 +82,12 @@ export class BookingsController {
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
   @Throttle({ default: { limit: 30, ttl: 60 } })
-  async acceptBooking(@Request() req: AuthRequest, @Param('id') id: string) {
-    return this.bookingsService.acceptBooking(id, req.user);
+  async acceptBooking(
+    @Request() req: AuthRequest,
+    @Param('id') id: string,
+    @Body() dto: AcceptBookingDto,
+  ) {
+    return this.bookingsService.acceptBooking(id, req.user, dto);
   }
 
   @Patch(':id/decline')

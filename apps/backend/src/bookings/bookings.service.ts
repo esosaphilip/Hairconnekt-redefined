@@ -19,6 +19,9 @@ import { Address } from '../entities/address.entity';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { RescheduleBookingDto } from './dto/reschedule-booking.dto';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
+import { AcceptBookingDto } from './dto/accept-booking.dto';
+import { ReassignBookingStaffDto } from './dto/reassign-booking-staff.dto';
+import { BulkCompleteBookingsDto } from './dto/bulk-complete-bookings.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AccessService } from '../authorization/access.service';
 import { berlinWallClockToUtcMs, getBerlinToday } from '../common/utils/berlin-time.util';
@@ -27,6 +30,31 @@ import { providerDayLockKey } from '../providers/staff-constants';
 import { toBookingResponse } from './booking-response.mapper';
 
 type NotificationPayload = Parameters<NotificationsService['sendToUser']>[0];
+
+/**
+ * HAI-14: thrown inside accept/reassign/reschedule transactions when the person is not
+ * free, so the 409 (which needs `alternatives`) is built AFTER the transaction released
+ * its connection — the same ordering rule as create (HAI-14 Fix 24).
+ */
+class StaffNotAvailableException extends Error {
+  constructor(readonly staffId: string) {
+    super('STAFF_NOT_AVAILABLE');
+    this.name = 'StaffNotAvailableException';
+  }
+}
+
+/**
+ * HAI-14: thrown inside accept when the booking already had a person (non-legacy) but
+ * nobody is free any more — the booking must NOT be confirmed. Distinct from
+ * `StaffNotAvailableException` so the route answers 409 `NO_STAFF_AVAILABLE`.
+ */
+class NoStaffAvailableException extends Error {
+  constructor() {
+    super('NO_STAFF_AVAILABLE');
+    this.name = 'NoStaffAvailableException';
+  }
+}
+
 
 @Injectable()
 export class BookingsService {
@@ -179,6 +207,116 @@ export class BookingsService {
     await manager.query(
       'SELECT pg_advisory_xact_lock(hashtext($1::text))',
       [lockKey],
+    );
+  }
+
+  /**
+   * HAI-14: runs `work` in a transaction that first takes the same provider-day lock as
+   * create, on either write path (real DataSource, or the repository connection when the
+   * service was constructed without one — mirrored by the tests). Used by accept,
+   * reassign and reschedule so all team writes serialise per provider and day.
+   */
+  private async runWithProviderDayLock<T>(
+    providerId: string,
+    scheduledDate: string,
+    work: (manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    const manager =
+      (this.dataSource as DataSource | undefined) ?? this.bookingRepo.manager.connection;
+    const queryRunner = manager.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+    try {
+      await this.acquireProviderDayXactLock(queryRunner.manager, providerId, scheduledDate);
+      const result = await work(queryRunner.manager);
+      await queryRunner.commitTransaction();
+      return result;
+    } catch (err) {
+      await queryRunner.rollbackTransaction();
+      throw err;
+    } finally {
+      await queryRunner.release();
+    }
+  }
+
+  /**
+   * HAI-14: the 409 for a person who is not free. `alternatives` are computed on fresh
+   * connections, so callers must invoke this only after their transaction released.
+   */
+  private async staffNotAvailableError(
+    providerId: string,
+    scheduledDate: string,
+    scheduledTime: string,
+    serviceIds: string[],
+    staffId: string,
+  ): Promise<ConflictException> {
+    let alternatives: Array<{ date: string; time: string }> | null = null;
+    try {
+      alternatives = await this.staffService.alternativesForTakenSlot(
+        providerId,
+        scheduledDate,
+        serviceIds,
+        staffId,
+        this.timeToMinutes(scheduledTime),
+      );
+    } catch {
+      alternatives = null;
+    }
+
+    const message = 'Dieses Teammitglied ist zu dieser Zeit nicht verfügbar.';
+    return new ConflictException(
+      alternatives
+        ? { message, errorCode: 'STAFF_NOT_AVAILABLE', alternatives }
+        : { message, errorCode: 'STAFF_NOT_AVAILABLE' },
+    );
+  }
+
+  /**
+   * HAI-14: a team reschedule must keep the assigned person free at the new slot
+   * (excluding the booking itself) and must NOT apply the provider-wide conflict check —
+   * another person's booking at that time is fine. Classic or unassigned bookings keep
+   * the provider-wide check unchanged. Runs inside the caller's provider-day lock.
+   */
+  private async applyRescheduleConflictCheck(
+    manager: EntityManager,
+    repo: Repository<Booking>,
+    providerId: string,
+    staffId: string | null,
+    scheduledDate: string,
+    scheduledTime: string,
+    serviceIds: string[],
+    serviceDurationMin: number,
+    bufferMin: number,
+    newStartMinutes: number,
+    newEndMinutes: number,
+    excludeBookingId: string,
+  ): Promise<void> {
+    if (staffId) {
+      const check = await this.staffService.isStaffFreeForBooking(
+        providerId,
+        scheduledDate,
+        scheduledTime,
+        serviceIds,
+        serviceDurationMin,
+        bufferMin,
+        staffId,
+        excludeBookingId,
+        manager,
+      );
+      if (check.teamMode) {
+        if (!check.free) throw new StaffNotAvailableException(staffId);
+        return;
+      }
+    }
+
+    await this.assertNoBookingConflict(
+      repo,
+      providerId,
+      scheduledDate,
+      newStartMinutes,
+      newEndMinutes,
+      bufferMin,
+      excludeBookingId,
     );
   }
 
@@ -420,7 +558,7 @@ export class BookingsService {
   private async loadFullBooking(id: string): Promise<Booking | null> {
     return this.bookingRepo.findOne({
       where: { id },
-      relations: ['services', 'provider', 'provider.user', 'client'],
+      relations: ['services', 'provider', 'provider.user', 'client', 'staff'],
     });
   }
 
@@ -526,6 +664,7 @@ export class BookingsService {
       const queryRunner = this.dataSource.createQueryRunner();
       await queryRunner.connect();
       await queryRunner.startTransaction();
+      let released = false;
       try {
         const manager = queryRunner.manager;
 
@@ -603,6 +742,10 @@ export class BookingsService {
         await queryRunner.commitTransaction();
       } catch (err) {
         await queryRunner.rollbackTransaction();
+        // HAI-14 Fix 24: release the runner BEFORE building the 409, so the conflict
+        // handler never holds a pool connection while `slotConflictError` opens its own.
+        await queryRunner.release();
+        released = true;
         if (this.isSlotUniqueViolation(err)) {
           throw await this.slotConflictError(
             providerId,
@@ -614,13 +757,14 @@ export class BookingsService {
         }
         throw err;
       } finally {
-        await queryRunner.release();
+        if (!released) await queryRunner.release();
       }
     } else {
       const nonTxDs = this.bookingRepo.manager.connection;
       const nonTxQr = nonTxDs.createQueryRunner();
       await nonTxQr.connect();
       await nonTxQr.startTransaction();
+      let released = false;
       try {
         const nonTxManager = nonTxQr.manager;
 
@@ -696,6 +840,9 @@ export class BookingsService {
         await nonTxQr.commitTransaction();
       } catch (err) {
         await nonTxQr.rollbackTransaction();
+        // HAI-14 Fix 24: same ordering as the transactional path — release first.
+        await nonTxQr.release();
+        released = true;
         if (this.isSlotUniqueViolation(err)) {
           throw await this.slotConflictError(
             providerId,
@@ -707,7 +854,7 @@ export class BookingsService {
         }
         throw err;
       } finally {
-        await nonTxQr.release();
+        if (!released) await nonTxQr.release();
       }
     }
 
@@ -752,7 +899,7 @@ export class BookingsService {
 
     const booking = await this.bookingRepo.findOne({
       where: { id },
-      relations: ['provider', 'provider.user', 'services', 'client'],
+      relations: ['provider', 'provider.user', 'services', 'client', 'staff'],
     });
 
     if (!booking) {
@@ -819,7 +966,7 @@ export class BookingsService {
 
     const [data, total] = await this.bookingRepo.findAndCount({
       where,
-      relations: ['provider', 'provider.user', 'services', 'client'],
+      relations: ['provider', 'provider.user', 'services', 'client', 'staff'],
       order: {
         scheduledDate: 'DESC',
         scheduledTime: 'DESC',
@@ -868,6 +1015,7 @@ export class BookingsService {
     }
 
     const bufferMin = initialBooking.provider?.bufferMinutes ?? 0;
+    const serviceIds = (initialBooking.services ?? []).map((s) => s.id);
     const serviceDurationMin = this.sumServiceDurationMin(initialBooking.services ?? []);
     const newStartMinutes = this.timeToMinutes(dto.scheduledTime);
     const newEndMinutes = newStartMinutes + serviceDurationMin + bufferMin;
@@ -880,100 +1028,59 @@ export class BookingsService {
       bufferMin,
     );
 
-    const useTransaction = !!this.dataSource;
     let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
 
-    if (useTransaction && this.dataSource) {
-      const queryRunner = this.dataSource.createQueryRunner();
-      await queryRunner.connect();
-      await queryRunner.startTransaction();
-      try {
-        const manager = queryRunner.manager;
-        const repo = manager.getRepository(Booking);
+    // Spec 1.0.7 §3.3 / HAI-14: the same provider-day lock as create, on either write
+    // path, so a team reschedule keeps the assigned person free at the new slot.
+    try {
+      await this.runWithProviderDayLock(
+        initialBooking.providerId,
+        dto.scheduledDate,
+        async (manager) => {
+          const repo = manager.getRepository(Booking);
 
-        await this.acquireProviderDayXactLock(
-          manager,
+          await this.applyRescheduleConflictCheck(
+            manager,
+            repo,
+            initialBooking.providerId,
+            initialBooking.staffId,
+            dto.scheduledDate,
+            dto.scheduledTime,
+            serviceIds,
+            serviceDurationMin,
+            bufferMin,
+            newStartMinutes,
+            newEndMinutes,
+            id,
+          );
+
+          const booking = await repo.findOne({ where: { id } });
+          if (!booking) throw new NotFoundException('Buchung nicht gefunden.');
+
+          booking.scheduledDate = dto.scheduledDate;
+          booking.scheduledTime = dto.scheduledTime;
+          booking.status = BookingStatus.PENDING;
+
+          if (dto.reason) {
+            booking.clientNotes = booking.clientNotes
+              ? `${booking.clientNotes}\n\n[Reschedule Reason]: ${dto.reason}`
+              : `[Reschedule Reason]: ${dto.reason}`;
+          }
+
+          await repo.save(booking);
+        },
+      );
+    } catch (err) {
+      if (err instanceof StaffNotAvailableException) {
+        throw await this.staffNotAvailableError(
           initialBooking.providerId,
           dto.scheduledDate,
+          dto.scheduledTime,
+          serviceIds,
+          err.staffId,
         );
-
-        await this.assertNoBookingConflict(
-          repo,
-          initialBooking.providerId,
-          dto.scheduledDate,
-          newStartMinutes,
-          newEndMinutes,
-          bufferMin,
-          id,
-        );
-
-        const booking = await repo.findOne({ where: { id } });
-        if (!booking) throw new NotFoundException('Buchung nicht gefunden.');
-
-        booking.scheduledDate = dto.scheduledDate;
-        booking.scheduledTime = dto.scheduledTime;
-        booking.status = BookingStatus.PENDING;
-
-        if (dto.reason) {
-          booking.clientNotes = booking.clientNotes
-            ? `${booking.clientNotes}\n\n[Reschedule Reason]: ${dto.reason}`
-            : `[Reschedule Reason]: ${dto.reason}`;
-        }
-
-        await repo.save(booking);
-        await queryRunner.commitTransaction();
-      } catch (err) {
-        await queryRunner.rollbackTransaction();
-        throw err;
-      } finally {
-        await queryRunner.release();
       }
-    } else {
-      const nonTxLockDs = this.bookingRepo.manager.connection;
-      const nonTxQr = nonTxLockDs.createQueryRunner();
-      await nonTxQr.connect();
-      await nonTxQr.startTransaction();
-      try {
-        const nonTxManager = nonTxQr.manager;
-        const nonTxRepo = nonTxManager.getRepository(Booking);
-
-        await this.acquireProviderDayXactLock(
-          nonTxManager,
-          initialBooking.providerId,
-          dto.scheduledDate,
-        );
-
-        await this.assertNoBookingConflict(
-          nonTxRepo,
-          initialBooking.providerId,
-          dto.scheduledDate,
-          newStartMinutes,
-          newEndMinutes,
-          bufferMin,
-          id,
-        );
-
-        const booking = await nonTxRepo.findOne({ where: { id } });
-        if (!booking) throw new NotFoundException('Buchung nicht gefunden.');
-
-        booking.scheduledDate = dto.scheduledDate;
-        booking.scheduledTime = dto.scheduledTime;
-        booking.status = BookingStatus.PENDING;
-
-        if (dto.reason) {
-          booking.clientNotes = booking.clientNotes
-            ? `${booking.clientNotes}\n\n[Reschedule Reason]: ${dto.reason}`
-            : `[Reschedule Reason]: ${dto.reason}`;
-        }
-
-        await nonTxRepo.save(booking);
-        await nonTxQr.commitTransaction();
-      } catch (err) {
-        await nonTxQr.rollbackTransaction();
-        throw err;
-      } finally {
-        await nonTxQr.release();
-      }
+      throw err;
     }
 
     const bookingAfter = await this.loadFullBooking(id);
@@ -1193,29 +1300,96 @@ export class BookingsService {
     }
   }
 
-  async acceptBooking(id: string, user: any) {
+  async acceptBooking(id: string, user: any, dto?: AcceptBookingDto) {
     const preCheck = await this.findBookingForProvider(id, user);
     if (preCheck.status === BookingStatus.CONFIRMED) {
       return this.findOne(id, user);
     }
 
-    let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
+    const providerId = preCheck.providerId;
+    const scheduledDate = preCheck.scheduledDate;
+    const scheduledTime = preCheck.scheduledTime;
+    const serviceIds = (preCheck.services ?? []).map((s) => s.id);
+    const bufferMin = preCheck.provider?.bufferMinutes ?? 0;
+    const serviceDurationMin = this.sumServiceDurationMin(preCheck.services ?? []);
+    const requestedStaffId = dto?.staffId ? dto.staffId.toLowerCase() : null;
+    const assignedStaffId = preCheck.staffId;
 
     try {
-      await this.transitionStatusWithTx(
-        id,
-        [BookingStatus.PENDING],
-        BookingStatus.CONFIRMED,
-        (b) => {
-          b.status = BookingStatus.CONFIRMED;
-        },
-      );
+      await this.runWithProviderDayLock(providerId, scheduledDate, async (manager) => {
+        const repo = manager.getRepository(Booking);
+        const booking = await repo.findOne({ where: { id } });
+        if (!booking) throw new NotFoundException('Booking not found');
+
+        if (booking.status === BookingStatus.CONFIRMED) return;
+        if (booking.status !== BookingStatus.PENDING) {
+          throw new BadRequestException('Nur ausstehende Buchungen können bestätigt werden.');
+        }
+
+        // `undefined` means "leave the stored person untouched" (classic providers).
+        let resolvedStaffId: string | null | undefined = undefined;
+
+        if (requestedStaffId) {
+          const check = await this.staffService.isStaffFreeForBooking(
+            providerId, scheduledDate, scheduledTime, serviceIds,
+            serviceDurationMin, bufferMin, requestedStaffId, id, manager,
+          );
+          if (check.teamMode) {
+            if (!check.eligible) {
+              throw new BadRequestException(
+                'Dieses Teammitglied ist für diesen Termin nicht verfügbar.',
+              );
+            }
+            if (!check.free) throw new StaffNotAvailableException(requestedStaffId);
+            resolvedStaffId = requestedStaffId;
+          }
+        } else if (assignedStaffId) {
+          const check = await this.staffService.isStaffFreeForBooking(
+            providerId, scheduledDate, scheduledTime, serviceIds,
+            serviceDurationMin, bufferMin, assignedStaffId, id, manager,
+          );
+          if (check.teamMode) {
+            if (check.free) {
+              resolvedStaffId = assignedStaffId;
+            } else {
+              const pick = await this.staffService.pickFreeStaffForBooking(
+                providerId, scheduledDate, scheduledTime, serviceIds,
+                serviceDurationMin, bufferMin, id, manager,
+              );
+              if (!pick.staffId) throw new NoStaffAvailableException();
+              resolvedStaffId = pick.staffId;
+            }
+          }
+        } else {
+          // Legacy booking (no person yet): auto-pick when a team is available, but a
+          // legacy booking that finds nobody stays NULL and is still confirmed.
+          const pick = await this.staffService.pickFreeStaffForBooking(
+            providerId, scheduledDate, scheduledTime, serviceIds,
+            serviceDurationMin, bufferMin, id, manager,
+          );
+          if (pick.teamMode) resolvedStaffId = pick.staffId ?? null;
+        }
+
+        if (resolvedStaffId !== undefined) booking.staffId = resolvedStaffId;
+        booking.status = BookingStatus.CONFIRMED;
+        await repo.save(booking);
+      });
     } catch (e) {
-      if (e instanceof BadRequestException) {
-        throw new BadRequestException('Nur ausstehende Buchungen können bestätigt werden.');
+      if (e instanceof StaffNotAvailableException) {
+        throw await this.staffNotAvailableError(
+          providerId, scheduledDate, scheduledTime, serviceIds, e.staffId,
+        );
+      }
+      if (e instanceof NoStaffAvailableException) {
+        throw new ConflictException({
+          message: 'Zurzeit ist kein Teammitglied für diesen Termin verfügbar.',
+          errorCode: 'NO_STAFF_AVAILABLE',
+        });
       }
       throw e;
     }
+
+    let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
 
     const bookingAfter = await this.loadFullBooking(id);
     if (bookingAfter?.provider) {
@@ -1393,5 +1567,142 @@ export class BookingsService {
     }
 
     return this.findOne(id, user);
+  }
+
+  /**
+   * HAI-14 (`PATCH /providers/me/bookings/:id/staff`): move a PENDING or CONFIRMED
+   * booking of the owner to another person. Team mode only (else 403 FEATURE_DISABLED).
+   * Same validation + free check as accept; `requestedStaffId` is never touched.
+   */
+  async reassignBookingStaff(id: string, user: any, dto: ReassignBookingStaffDto) {
+    const actor = this.access.ensureAuthenticatedActor(user);
+    await this.access.authorizeBooking(actor, 'booking:accept', id);
+
+    const booking = await this.bookingRepo.findOne({
+      where: { id },
+      relations: ['provider', 'services'],
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+
+    const provider = await this.providerRepo.findOne({ where: { id: booking.providerId } });
+    if (!provider || !(await this.staffService.isTeamModeProvider(provider))) {
+      throw new ForbiddenException({
+        message: 'Die Team-Funktion ist für diesen Betrieb nicht aktiviert.',
+        errorCode: 'FEATURE_DISABLED',
+      });
+    }
+
+    if (
+      booking.status !== BookingStatus.PENDING &&
+      booking.status !== BookingStatus.CONFIRMED
+    ) {
+      throw new ConflictException('Diese Buchung kann nicht umgeplant werden.');
+    }
+
+    const serviceIds = (booking.services ?? []).map((s) => s.id);
+    const bufferMin = booking.provider?.bufferMinutes ?? 0;
+    const serviceDurationMin = this.sumServiceDurationMin(booking.services ?? []);
+    const newStaffId = dto.staffId.toLowerCase();
+    const newStaffName = await this.staffService.getStaffDisplayName(newStaffId);
+
+    try {
+      await this.runWithProviderDayLock(booking.providerId, booking.scheduledDate, async (manager) => {
+        const repo = manager.getRepository(Booking);
+
+        const check = await this.staffService.isStaffFreeForBooking(
+          booking.providerId,
+          booking.scheduledDate,
+          booking.scheduledTime,
+          serviceIds,
+          serviceDurationMin,
+          bufferMin,
+          newStaffId,
+          id,
+          manager,
+        );
+        if (!check.eligible) {
+          throw new BadRequestException(
+            'Dieses Teammitglied ist für diesen Termin nicht verfügbar.',
+          );
+        }
+        if (!check.free) throw new StaffNotAvailableException(newStaffId);
+
+        const row = await repo.findOne({ where: { id } });
+        if (!row) throw new NotFoundException('Booking not found');
+        row.staffId = newStaffId;
+        await repo.save(row);
+      });
+    } catch (err) {
+      if (err instanceof StaffNotAvailableException) {
+        throw await this.staffNotAvailableError(
+          booking.providerId,
+          booking.scheduledDate,
+          booking.scheduledTime,
+          serviceIds,
+          err.staffId,
+        );
+      }
+      throw err;
+    }
+
+    // Rule 3 push (spec 1.0.7 §2): only when the client cares — confirmed, or the client
+    // had chosen a person themselves.
+    const shouldPush =
+      booking.status === BookingStatus.CONFIRMED || booking.requestedStaffId != null;
+    if (shouldPush && newStaffName) {
+      try {
+        await this.notificationsService.sendToUser({
+          userId: booking.clientId,
+          type: 'booking_staff_changed',
+          titleDe: 'Neue Betreuung für deinen Termin',
+          titleEn: 'New team member for your appointment',
+          bodyDe: `Dein Termin ist jetzt bei ${newStaffName}.`,
+          bodyEn: `Your appointment is now with ${newStaffName}.`,
+          data: { screen: `/(client)/appointments/${booking.id}`, bookingId: booking.id },
+        });
+      } catch (err) {
+        this.logger.error(
+          `Notification dispatch failed for booking ${booking.id}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
+    return this.findOne(id, user);
+  }
+
+  /**
+   * HAI-14 (`POST /providers/me/bookings/complete`): complete many of the owner's
+   * bookings in one call. Every id gets its own result so one bad id never stops the
+   * others. Usable by classic providers too (same rule as the single complete).
+   */
+  async bulkCompleteBookings(user: any, dto: BulkCompleteBookingsDto) {
+    const actor = this.access.ensureAuthenticatedActor(user);
+    const provider = await this.providerRepo.findOne({ where: { userId: actor.id } });
+    if (!provider) throw new ForbiddenException('Nicht autorisiert.');
+
+    const results: Array<
+      | { bookingId: string; result: 'completed' }
+      | { bookingId: string; error: 'NOT_FOUND' | 'INVALID_STATUS' }
+    > = [];
+
+    for (const bookingId of dto.bookingIds) {
+      const booking = await this.bookingRepo.findOne({ where: { id: bookingId } });
+      if (!booking || booking.providerId !== provider.id) {
+        results.push({ bookingId, error: 'NOT_FOUND' });
+        continue;
+      }
+      if (booking.status !== BookingStatus.IN_PROGRESS) {
+        results.push({ bookingId, error: 'INVALID_STATUS' });
+        continue;
+      }
+
+      booking.status = BookingStatus.COMPLETED;
+      await this.bookingRepo.save(booking);
+      results.push({ bookingId, result: 'completed' });
+    }
+
+    return { results };
   }
 }

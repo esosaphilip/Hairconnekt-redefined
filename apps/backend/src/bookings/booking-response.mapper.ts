@@ -29,6 +29,12 @@ export function toBookingResponse(
   delete raw.addressCity;
   delete raw.addressPostalCode;
 
+  // HAI-14: the raw `staff` entity (with e-mail etc.) must never reach the wire — the
+  // public shape is built below from the allowlist.
+  const staffSource: any = (booking as any).staff ?? null;
+  delete raw.staff;
+  delete raw.requestedStaff;
+
   const actorId = actor?.id || actor?.sub;
   const actorRole = actor?.role;
 
@@ -156,11 +162,32 @@ export function toBookingResponse(
     };
   }
 
+  // 3. HAI-14: the assigned team member (spec 1.0.7 §3.2/§3.3), strict allowlist.
+  const mappedStaff = staffSource
+    ? {
+        id: staffSource.id,
+        displayName: staffSource.displayName ?? null,
+        avatarUrl: staffSource.avatarUrl ?? null,
+      }
+    : null;
+
+  let staff: any;
+  if (isCallerClient) {
+    // Clients never see the raw ids; they get `staff` only when they chose the person
+    // (§3.3) or the booking is already confirmed/in progress/completed.
+    delete raw.staffId;
+    delete raw.requestedStaffId;
+    staff = booking.requestedStaffId != null || isConfirmedStatus ? mappedStaff : null;
+  } else {
+    staff = mappedStaff;
+  }
+
   return {
     ...raw,
     address: mappedAddress,
     ...(mappedProvider !== undefined ? { provider: mappedProvider } : {}),
     ...(mappedClient !== undefined ? { client: mappedClient } : {}),
     services: booking.services ?? raw.services ?? [],
+    staff,
   };
 }
