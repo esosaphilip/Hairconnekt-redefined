@@ -14,7 +14,7 @@ import { AvailabilitySchedule } from '../entities/availability-schedule.entity';
 import { User } from '../entities/user.entity';
 import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
-import { TEAM_PROVIDER_TYPES, staffHoursLockKey } from './staff-constants';
+import { TEAM_PROVIDER_TYPES, staffHoursLockKey, providerDayLockKey } from './staff-constants';
 import { PublicTeamMember, isPublicProviderStatus } from './public-provider';
 import { CreateStaffDto, UpdateStaffDto, CreateStaffAbsenceDto, StaffScheduleDayDto } from './dto/staff.dto';
 
@@ -612,8 +612,9 @@ export class StaffService {
     return this.staffRepo.manager.transaction(async (manager) => {
       const txRepos = this.reposFor(manager);
       for (let date = startDate; date <= endDate; date = this.addDays(date, 1)) {
+        // HAI-13 Fix 2: the SAME key the booking create takes (one shared builder).
         await manager.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [
-          `${provider.id}|${date}`,
+          providerDayLockKey(provider.id, date),
         ]);
       }
 

@@ -236,6 +236,12 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       .set('Authorization', `Bearer ${token}`)
       .send(body);
 
+  const postAbsence = (token: string, staffId: string, body: Record<string, unknown>) =>
+    request(ctx.app.getHttpServer())
+      .post(`/api/v1/providers/me/staff/${staffId}/absences`)
+      .set('Authorization', `Bearer ${token}`)
+      .send(body);
+
   const availableTimes = (slots: Array<{ time: string; available: boolean }>) =>
     slots.filter((s) => s.available).map((s) => s.time);
 
@@ -350,6 +356,8 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
       .getRepository(Booking)
       .findOneByOrFail({ id: created.body.booking.id });
     expect(row.staffId).toBeNull();
+    // HAI-13 Fix 1: a classic provider must never persist a `requestedStaffId`.
+    expect(row.requestedStaffId).toBeNull();
   }));
 
   // 5
@@ -1299,8 +1307,10 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     expect(ok.body.conflicts).toEqual([]);
   }));
 
-  // 34 — Fix 3: absence create and booking create share the provider-day lock.
-  it('34. a parallel absence and booking never leave a silent booking on the absence day', runTest(async () => {
+  // 34 — HAI-13 Fix 2: absence create and booking create share ONE provider-day lock key.
+  // (Deterministic replacement for the old racy test 34 — no conditional assertions.)
+
+  it('34a. booking create and absence create request the same provider-day lock key', runTest(async () => {
     setMode('on');
     const { token, provider, services } = await createTestProvider(ctx.dataSource);
     await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
@@ -1308,32 +1318,92 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     const { token: clientToken } = await createTestClient(ctx.dataSource);
     const date = WED();
 
-    const [absenceRes, bookingRes] = await Promise.all([
-      request(ctx.app.getHttpServer())
-        .post(`/api/v1/providers/me/staff/${anna.id}/absences`)
-        .set('Authorization', `Bearer ${token}`)
-        .send({ startDate: date, endDate: date, reason: 'Urlaub' }),
-      postBooking(clientToken, {
+    // Both call sites must go through the single shared key builder.
+    const staffConstants = require('../src/providers/staff-constants') as {
+      providerDayLockKey: (providerId: string, date: string) => string;
+    };
+    const spy = jest.spyOn(staffConstants, 'providerDayLockKey');
+    try {
+      await postBooking(clientToken, {
         providerId: provider.id,
         serviceIds: [services[0].id],
         scheduledDate: date,
         scheduledTime: '12:00',
         isMobile: false,
         staffId: anna.id,
-      }),
-    ]);
+      }).expect(201);
 
-    expect([201, 400, 409]).toContain(absenceRes.status);
+      await postAbsence(token, anna.id, {
+        startDate: date,
+        endDate: date,
+        reason: 'Urlaub',
+      }).expect(201);
 
-    const bookedAnna = bookingRes.status === 201 && bookingRes.body.booking.staffId === anna.id;
-    if (bookedAnna) {
-      const conflictIds = (absenceRes.body.conflicts ?? []).map((c: { id: string }) => c.id);
-      // The booking must be reported by the absence — never a silent booking.
-      expect(conflictIds).toContain(bookingRes.body.booking.id);
-    } else {
-      // Otherwise the booking was rejected or assigned to someone else.
-      expect([201, 409]).toContain(bookingRes.status);
+      const keys = spy.mock.results.map((r) => r.value);
+      // Booking create (once) and absence create (once) built exactly the same key.
+      expect(keys).toContain(`${provider.id}|${date}`);
+      expect(new Set(keys)).toEqual(new Set([`${provider.id}|${date}`]));
+      expect(keys.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      spy.mockRestore();
     }
+  }));
+
+  it('34b. booking first, then an absence for that day reports the booking as a conflict', runTest(async () => {
+    setMode('on');
+    const { token, provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const { token: clientToken } = await createTestClient(ctx.dataSource);
+    const date = WED();
+
+    const booking = await postBooking(clientToken, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: date,
+      scheduledTime: '12:00',
+      isMobile: false,
+      staffId: anna.id,
+    }).expect(201);
+
+    const absence = await postAbsence(token, anna.id, {
+      startDate: date,
+      endDate: date,
+      reason: 'Urlaub',
+    }).expect(201);
+
+    const conflictIds = (absence.body.conflicts as Array<{ id: string }>).map((c) => c.id);
+    expect(conflictIds).toContain(booking.body.booking.id);
+  }));
+
+  it('34c. absence first: the person is 409, the same request without staffId goes to the other person', runTest(async () => {
+    setMode('on');
+    const { token, provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const nala = await makeStaff(provider, { displayName: 'Nala', services: [services[0]] });
+    const { token: clientToken } = await createTestClient(ctx.dataSource);
+    const date = WED();
+
+    await postAbsence(token, anna.id, {
+      startDate: date,
+      endDate: date,
+      reason: 'Urlaub',
+    }).expect(201);
+
+    const base = {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: date,
+      scheduledTime: '12:00',
+      isMobile: false,
+    };
+
+    const taken = await postBooking(clientToken, { ...base, staffId: anna.id }).expect(409);
+    expect(taken.body.errorCode).toBe('SLOT_TAKEN');
+
+    const auto = await postBooking(clientToken, base).expect(201);
+    expect(auto.body.booking.staffId).toBe(nala.id);
   }));
 
   // 35 — Fix 4: a unique-index clash on the slot is a 409, not a 500.

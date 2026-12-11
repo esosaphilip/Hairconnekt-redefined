@@ -16,3 +16,13 @@ export const TEAM_PROVIDER_TYPES: ProviderType[] = [ProviderType.SALON, Provider
 export function staffHoursLockKey(providerId: string): string {
   return `staff-hours|${providerId}`;
 }
+
+/**
+ * HAI-13 Fix 2: ONE key builder for the provider-day advisory lock. Booking create
+ * (`acquireProviderDayXactLock`) and `createAbsence` must both take exactly this key, so an
+ * absence and a booking for the same provider and day can never run at the same time. Do
+ * not hand-write the `${providerId}|${date}` string anywhere else.
+ */
+export function providerDayLockKey(providerId: string, date: string): string {
+  return `${providerId}|${date}`;
+}

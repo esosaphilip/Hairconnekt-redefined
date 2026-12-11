@@ -23,6 +23,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { AccessService } from '../authorization/access.service';
 import { berlinWallClockToUtcMs, getBerlinToday } from '../common/utils/berlin-time.util';
 import { StaffService } from '../providers/staff.service';
+import { providerDayLockKey } from '../providers/staff-constants';
 import { toBookingResponse } from './booking-response.mapper';
 
 type NotificationPayload = Parameters<NotificationsService['sendToUser']>[0];
@@ -172,7 +173,9 @@ export class BookingsService {
     providerId: string,
     scheduledDate: string,
   ): Promise<void> {
-    const lockKey = `${providerId}|${scheduledDate}`;
+    // HAI-13 Fix 2: the key comes from the one shared builder (`providerDayLockKey`), also
+    // used by `createAbsence`, so both paths provably take the same advisory lock.
+    const lockKey = providerDayLockKey(providerId, scheduledDate);
     await manager.query(
       'SELECT pg_advisory_xact_lock(hashtext($1::text))',
       [lockKey],
@@ -590,7 +593,7 @@ export class BookingsService {
           notificationsPending: false,
           notificationsError: null,
           staffId: staffResolution.staffId,
-          requestedStaffId: normalizedRequestedStaffId,
+          requestedStaffId: staffResolution.requestedStaffId,
           ...(addressSnapshot || {}),
         });
 
@@ -684,7 +687,7 @@ export class BookingsService {
           notificationsPending: false,
           notificationsError: null,
           staffId: staffResolution.staffId,
-          requestedStaffId: normalizedRequestedStaffId,
+          requestedStaffId: staffResolution.requestedStaffId,
           ...(addressSnapshot || {}),
         });
 
