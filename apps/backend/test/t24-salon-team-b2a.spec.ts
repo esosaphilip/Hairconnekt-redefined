@@ -20,7 +20,11 @@ import { TimeBlock } from '../src/entities/time-block.entity';
 import { Booking, BookingStatus } from '../src/entities/booking.entity';
 import { PUBLIC_PROVIDER_PROFILE_KEYS } from '../src/providers/public-provider';
 import { BookingsService } from '../src/bookings/bookings.service';
+import { StaffService } from '../src/providers/staff.service';
 import { getBerlinToday } from '../src/common/utils/berlin-time.util';
+
+/** Fix HAI-12 #10: deterministic, collision-free booking numbers (no random suffix). */
+let directBookingSeq = 0;
 
 /** Seven-day weekly hours (0 = Sunday). `openDays` are open `open`–`close`. */
 function weekly(openDays: number[], open = '10:00', close = '18:00') {
@@ -206,7 +210,7 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     const total = opts.services.reduce((sum, s) => sum + Number(s.price), 0);
     return repo.save(
       repo.create({
-        bookingNumber: `HC-${opts.scheduledDate.replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`,
+        bookingNumber: `TST-${(++directBookingSeq).toString().padStart(6, '0')}`,
         clientId: opts.clientId,
         providerId: opts.providerId,
         status: opts.status ?? BookingStatus.PENDING,
@@ -420,15 +424,17 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     setMode('on');
     const { provider, services } = await createTestProvider(ctx.dataSource);
     await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    // HAI-12 #2: the 5 h service must exist before the person and be offered by her —
+    // a `staffId` no longer bypasses the eligibility filter.
+    const long = await addService(provider.id, services[0].categoryId, '5h Style', 300);
     // Person starts earlier than the salon: the salon opening wins.
     const anna = await makeStaff(provider, {
       displayName: 'Anna',
-      services: [services[0]],
+      services: [long],
       openDays: MON_SAT,
       open: '09:00',
       close: '18:00',
     });
-    const long = await addService(provider.id, services[0].categoryId, '5h Style', 300);
 
     const res = await getSlots(provider.id, WED(), `&staffId=${anna.id}&serviceIds=${long.id}`).expect(200);
     const offered = availableTimes(res.body.slots);
@@ -1206,5 +1212,270 @@ describe('T24: Salon & Barbershop B2a — availability engine, team slots, staff
     await request(ctx.app.getHttpServer())
       .get(`/api/v1/providers/${provider.id}/staff`)
       .expect(404);
+  }));
+
+  // ═════════════ HAI-12 CodeRabbit review fixes (spec 1.0.7 B2a) ═════════════
+
+  // 31 — Fix 1: a start before the person's shift is not allowed.
+  it("31. a start before the person's shift gives 409 and is never auto-picked", runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const anna = await makeStaff(provider, {
+      displayName: 'Anna',
+      services: [services[0]],
+      openDays: MON_SAT,
+      open: '12:00',
+      close: '18:00',
+    });
+    const nala = await makeStaff(provider, {
+      displayName: 'Nala',
+      services: [services[0]],
+      openDays: MON_SAT,
+      open: '10:00',
+      close: '18:00',
+    });
+    const { token } = await createTestClient(ctx.dataSource);
+    const base = {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      isMobile: false,
+    };
+
+    // Explicit Anna at 10:00 (before her 12:00 shift) → 409, never a silent booking.
+    const explicit = await postBooking(token, {
+      ...base,
+      scheduledTime: '10:00',
+      staffId: anna.id,
+    }).expect(409);
+    expect(explicit.body.errorCode).toBe('SLOT_TAKEN');
+
+    // Auto-pick at 10:00 must never choose Anna; only Nala is within her shift.
+    const auto = await postBooking(token, { ...base, scheduledTime: '10:00' }).expect(201);
+    expect(auto.body.booking.staffId).toBe(nala.id);
+
+    // 12:00 is inside Anna's shift → still valid.
+    const midday = await postBooking(token, {
+      ...base,
+      scheduledTime: '12:00',
+      staffId: anna.id,
+    }).expect(201);
+    expect(midday.body.booking.staffId).toBe(anna.id);
+  }));
+
+  // 32 — Fix 2: a `staffId` no longer bypasses the eligibility filter.
+  it('32. slots with a staffId that does not offer the service give no free slots', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const s1 = services[0];
+    const s2 = await addService(provider.id, s1.categoryId, 'Extra', 60);
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [s1] });
+
+    // Anna does not offer s2 → no free slots at all (not even 10:00).
+    const res = await getSlots(provider.id, WED(), `&staffId=${anna.id}&serviceIds=${s2.id}`).expect(200);
+    expect(availableTimes(res.body.slots)).toEqual([]);
+  }));
+
+  // 33 — Fix 3: an absence is capped at 90 days.
+  it('33. an absence longer than 90 days gives 400, exactly 90 days is accepted', runTest(async () => {
+    setMode('on');
+    const { token, provider, services } = await createTestProvider(ctx.dataSource);
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const today = getBerlinToday();
+
+    const tooLong = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/providers/me/staff/${anna.id}/absences`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ startDate: today, endDate: addDaysLocal(today, 90), reason: 'Urlaub' });
+    expect(tooLong.status).toBe(400);
+
+    const ok = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/providers/me/staff/${anna.id}/absences`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ startDate: today, endDate: addDaysLocal(today, 89), reason: 'Urlaub' })
+      .expect(201);
+    expect(ok.body.conflicts).toEqual([]);
+  }));
+
+  // 34 — Fix 3: absence create and booking create share the provider-day lock.
+  it('34. a parallel absence and booking never leave a silent booking on the absence day', runTest(async () => {
+    setMode('on');
+    const { token, provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const { token: clientToken } = await createTestClient(ctx.dataSource);
+    const date = WED();
+
+    const [absenceRes, bookingRes] = await Promise.all([
+      request(ctx.app.getHttpServer())
+        .post(`/api/v1/providers/me/staff/${anna.id}/absences`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ startDate: date, endDate: date, reason: 'Urlaub' }),
+      postBooking(clientToken, {
+        providerId: provider.id,
+        serviceIds: [services[0].id],
+        scheduledDate: date,
+        scheduledTime: '12:00',
+        isMobile: false,
+        staffId: anna.id,
+      }),
+    ]);
+
+    expect([201, 400, 409]).toContain(absenceRes.status);
+
+    const bookedAnna = bookingRes.status === 201 && bookingRes.body.booking.staffId === anna.id;
+    if (bookedAnna) {
+      const conflictIds = (absenceRes.body.conflicts ?? []).map((c: { id: string }) => c.id);
+      // The booking must be reported by the absence — never a silent booking.
+      expect(conflictIds).toContain(bookingRes.body.booking.id);
+    } else {
+      // Otherwise the booking was rejected or assigned to someone else.
+      expect([201, 409]).toContain(bookingRes.status);
+    }
+  }));
+
+  // 35 — Fix 4: a unique-index clash on the slot is a 409, not a 500.
+  it('35. a unique-index slot clash returns 409 SLOT_TAKEN, not 500', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const { user: client } = await createTestClient(ctx.dataSource);
+    const { token } = await createTestClient(ctx.dataSource);
+    const date = WED();
+
+    // COMPLETED is invisible to the engine's occupancy check, but the partial unique
+    // index (`status <> 'CANCELLED'`) still rejects a second active row at that slot.
+    await directBooking({
+      providerId: provider.id,
+      clientId: client.id,
+      services: [services[0]],
+      scheduledDate: date,
+      scheduledTime: '12:00',
+      status: BookingStatus.COMPLETED,
+      staffId: anna.id,
+    });
+
+    const res = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: date,
+      scheduledTime: '12:00',
+      isMobile: false,
+      staffId: anna.id,
+    }).expect(409);
+    expect(res.body.errorCode).toBe('SLOT_TAKEN');
+    expect(Array.isArray(res.body.alternatives)).toBe(true);
+  }));
+
+  // 36 — Fix 5: no eligible candidate → no next-date search at all.
+  it('36. a service nobody offers gives no nextAvailableDate and loads only the requested day', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const orphan = await addService(provider.id, services[0].categoryId, 'Nobody offers', 60);
+
+    const staffService = ctx.module.get(StaffService);
+    const spy = jest.spyOn(staffService as any, 'loadTeamDayContext');
+    try {
+      const res = await getSlots(provider.id, WED(), `&serviceIds=${orphan.id}`).expect(200);
+      expect(res.body).not.toHaveProperty('nextAvailableDate');
+      // The 30-day search must be skipped: only the requested day is loaded.
+      expect(spy.mock.calls.length).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }));
+
+  // 37 — Fix 6: a non-YYYY-MM-DD date is a 400, never a 500.
+  it('37. a non-YYYY-MM-DD date gives 400, not 500', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+
+    const res = await getSlots(provider.id, '2099-01-10T00:00:00Z').expect(400);
+    expect(typeof res.body.message).toBe('string');
+  }));
+
+  // 38 — Fix 7: ids are normalised to lower case.
+  it('38. the upper-case spelling of an id selects the same person (slots, /staff, create)', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+
+    const lower = await getSlots(provider.id, WED(), `&staffId=${anna.id}`).expect(200);
+    const upper = await getSlots(provider.id, WED(), `&staffId=${anna.id.toUpperCase()}`).expect(200);
+    expect(availableTimes(upper.body.slots)).toEqual(availableTimes(lower.body.slots));
+    expect(availableTimes(upper.body.slots).length).toBeGreaterThan(0);
+
+    const staffRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/providers/${provider.id}/staff?serviceIds=${services[0].id.toUpperCase()}`)
+      .expect(200);
+    expect(staffRes.body.map((s: { id: string }) => s.id)).toEqual([anna.id]);
+
+    const { token } = await createTestClient(ctx.dataSource);
+    const created = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+      staffId: anna.id.toUpperCase(),
+    }).expect(201);
+    const row = await ctx.dataSource
+      .getRepository(Booking)
+      .findOneByOrFail({ id: created.body.booking.id });
+    expect(row.staffId).toBe(anna.id);
+    expect(row.requestedStaffId).toBe(anna.id);
+  }));
+
+  // 39 — Fix 8: replay respects the requested person in team mode.
+  it('39. team replay matches the requested person; classic replay is unchanged', runTest(async () => {
+    setMode('on');
+    const { provider, services } = await createTestProvider(ctx.dataSource);
+    await setSalonHours(provider.id, MON_SAT, '10:00', '18:00');
+    const anna = await makeStaff(provider, { displayName: 'Anna', services: [services[0]] });
+    const nala = await makeStaff(provider, { displayName: 'Nala', services: [services[0]] });
+    const { token } = await createTestClient(ctx.dataSource);
+    const base = {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '12:00',
+      isMobile: false,
+    };
+
+    const first = await postBooking(token, { ...base, staffId: anna.id }).expect(201);
+    expect(first.body.booking.staffId).toBe(anna.id);
+
+    // Same client, slot and services but a different person → a new booking, not Anna's.
+    const other = await postBooking(token, { ...base, staffId: nala.id }).expect(201);
+    expect(other.body.booking.id).not.toBe(first.body.booking.id);
+    expect(other.body.booking.staffId).toBe(nala.id);
+
+    // The identical Anna request replays the very same booking.
+    const replay = await postBooking(token, { ...base, staffId: anna.id }).expect(201);
+    expect(replay.body.booking.id).toBe(first.body.booking.id);
+
+    // Classic replay stays unchanged (staffId is ignored, the pending booking replays).
+    setMode('off');
+    const classic = await createTestProvider(ctx.dataSource, {
+      providerOverrides: { providerType: ProviderType.FREELANCER },
+    });
+    const cbase = {
+      providerId: classic.provider.id,
+      serviceIds: [classic.services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '12:00',
+      isMobile: false,
+    };
+    const cFirst = await postBooking(token, cbase).expect(201);
+    const cReplay = await postBooking(token, cbase).expect(201);
+    expect(cReplay.body.booking.id).toBe(cFirst.body.booking.id);
   }));
 });
