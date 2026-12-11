@@ -1272,14 +1272,20 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
     // Review HAI-8 #2: a deleted staff row takes its blocks with it.
     expect(await fkDeleteRule('FK_time_blocks_staffId')).toBe('CASCADE');
 
-    // HAI-9 #1 added a newer, schema-less migration on top, so the B1 migration is now
-    // the second-newest. The first undo reverts HAI-9's (its down() only deletes staff
-    // absences, no schema change), the second reverts B1 (drops the team tables).
-    await ctx.dataSource.undoLastMigration({ transaction: 'each' });
+    // Migrations stacked on top of B1, newest first:
+    //   1. HAI-9  20261211000000 — schema-less (its down() only deletes staff absences)
+    //   2. HAI-10 20261210000001 — staff-aware active-slot index (indexes only, no table)
+    //   3. HAI-8  20261210000000 — the B1 team tables
+    // The first two undos leave the team tables untouched; the third drops them.
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-9
     expect(await relationExists('staff')).toBe(true);
     expect(await relationExists('staff_schedules')).toBe(true);
 
-    await ctx.dataSource.undoLastMigration({ transaction: 'each' });
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-10
+    expect(await relationExists('staff')).toBe(true);
+    expect(await relationExists('staff_schedules')).toBe(true);
+
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // B1
     expect(await relationExists('staff')).toBe(false);
     expect(await relationExists('staff_schedules')).toBe(false);
     expect(await relationExists('staff_services')).toBe(false);

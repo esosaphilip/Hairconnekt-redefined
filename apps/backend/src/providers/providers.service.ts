@@ -672,7 +672,10 @@ export class ProvidersService {
 
     const startingPrice = cheapestService ? Number(cheapestService.price) : null;
 
-    return toPublicProviderProfile(provider, { startingPrice, distanceKm });
+    // Spec 1.0.7 §2 rule 8 — additive team block; classic providers stay `teamMode:false, team:[]`.
+    const { teamMode, team } = await this.staffService.getTeamForProfile(provider);
+
+    return toPublicProviderProfile(provider, { startingPrice, distanceKm, teamMode, team });
   }
 
   async getPublicServices(providerId: string) {
@@ -814,10 +817,20 @@ export class ProvidersService {
     return aStart < bEnd && bStart < aEnd;
   }
 
-  async getAvailableSlots(providerId: string, dateStr: string) {
+  async getAvailableSlots(
+    providerId: string,
+    dateStr: string,
+    rawServiceIds?: string,
+    rawStaffId?: string,
+  ) {
     if (!dateStr) {
       throw new BadRequestException('date parameter is required (YYYY-MM-DD)');
     }
+
+    // New optional params are always validated, independent of the team switch
+    // (spec 1.0.7 §3.2 — unknown query params stay ignored, new ones are strict).
+    const serviceIds = this.staffService.parseServiceIdsParam(rawServiceIds);
+    const staffId = this.staffService.parseStaffIdParam(rawStaffId);
 
     const dateParam = dateStr;
 
@@ -839,6 +852,20 @@ export class ProvidersService {
       return { date: dateStr, providerId, slots: [] };
     }
 
+    // Team path: only for a team-mode provider AND when a new param was supplied.
+    // Without new params the classic body stays byte-identical (t24 test 1 / t23).
+    const wantsTeam = serviceIds !== undefined || staffId !== undefined;
+    if (wantsTeam && (await this.staffService.isTeamModeProvider(provider))) {
+      const { slots, nextAvailableDate } = await this.staffService.getTeamSlots(
+        provider,
+        dateParam,
+        { serviceIds, staffId },
+      );
+      return nextAvailableDate
+        ? { date: dateParam, providerId, slots, nextAvailableDate }
+        : { date: dateParam, providerId, slots };
+    }
+
     const date = new Date(dateStr);
     const dayOfWeek = date.getDay();
 
@@ -854,6 +881,19 @@ export class ProvidersService {
     const closeMinutes = this.timeToMinutes(schedule.closeTime);
     const bufferMin = provider.bufferMinutes ?? 0;
     const slotInterval = 30;
+
+    // Classic path with `serviceIds`: the grid step is unchanged, but the requested
+    // duration is used for the "fits before closing" and overlap checks (t24 test 2).
+    let requestDurationMin = slotInterval;
+    if (serviceIds && serviceIds.length) {
+      const services = await this.serviceRepo.find({
+        where: { id: In(serviceIds), providerId },
+      });
+      requestDurationMin = Math.max(
+        services.reduce((sum, s) => sum + (Number(s.durationMin) || 0), 0),
+        slotInterval,
+      );
+    }
 
     const allSlotMinutes: number[] = [];
     for (
@@ -926,8 +966,8 @@ export class ProvidersService {
       const mins = (slotMinute % 60).toString().padStart(2, '0');
       const timeStr = `${hours}:${mins}`;
       const isPastTime = isToday && slotMinute < nowMinutes;
-      const slotClosesBeforeEnd = slotMinute + slotInterval + bufferMin <= closeMinutes;
-      const overlaps = doesSlotOverlap(slotMinute, slotInterval + bufferMin);
+      const slotClosesBeforeEnd = slotMinute + requestDurationMin + bufferMin <= closeMinutes;
+      const overlaps = doesSlotOverlap(slotMinute, requestDurationMin + bufferMin);
       const available = !isPastTime && slotClosesBeforeEnd && !overlaps;
       return {
         time: timeStr,

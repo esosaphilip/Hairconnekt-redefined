@@ -22,6 +22,7 @@ import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AccessService } from '../authorization/access.service';
 import { berlinWallClockToUtcMs, getBerlinToday } from '../common/utils/berlin-time.util';
+import { StaffService } from '../providers/staff.service';
 import { toBookingResponse } from './booking-response.mapper';
 
 type NotificationPayload = Parameters<NotificationsService['sendToUser']>[0];
@@ -45,6 +46,7 @@ export class BookingsService {
     private readonly addressRepo: Repository<Address>,
     private readonly notificationsService: NotificationsService,
     private readonly access: AccessService,
+    private readonly staffService: StaffService,
     @InjectDataSource() private readonly dataSource?: DataSource,
   ) {}
 
@@ -365,7 +367,7 @@ export class BookingsService {
       providerId: dto.providerId,
     });
 
-    const { providerId, serviceIds, scheduledDate, scheduledTime, isMobile, clientNotes } = dto;
+    const { providerId, serviceIds, scheduledDate, scheduledTime, isMobile, clientNotes, staffId: requestedStaffId } = dto;
     const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
     const timeRegex = /^\d{2}:\d{2}$/;
 
@@ -477,14 +479,29 @@ export class BookingsService {
           };
         }
 
-        await this.assertNoBookingConflict(
-          manager.getRepository(Booking),
+        // Spec 1.0.7 §3.3 — one shared engine decides the team member. Classic
+        // providers get `teamMode:false` and keep the provider-wide conflict check.
+        const staffResolution = await this.staffService.resolveStaffForBooking(
+          manager,
           providerId,
           scheduledDate,
-          newStartMinutes,
-          newEndMinutes,
+          scheduledTime,
+          serviceIds,
+          serviceDurationMin,
           bufferMin,
+          requestedStaffId ?? null,
         );
+
+        if (!staffResolution.teamMode) {
+          await this.assertNoBookingConflict(
+            manager.getRepository(Booking),
+            providerId,
+            scheduledDate,
+            newStartMinutes,
+            newEndMinutes,
+            bufferMin,
+          );
+        }
 
         const bookingNumber = await this.generateBookingNumber(scheduledDate, manager);
 
@@ -502,6 +519,8 @@ export class BookingsService {
           paymentMethod: 'CASH',
           notificationsPending: false,
           notificationsError: null,
+          staffId: staffResolution.staffId,
+          requestedStaffId: staffResolution.requestedStaffId,
           ...(addressSnapshot || {}),
         });
 
@@ -544,14 +563,28 @@ export class BookingsService {
           };
         }
 
-        await this.assertNoBookingConflict(
-          nonTxManager.getRepository(Booking),
+        // Same shared engine as the transactional path (spec 1.0.7 §3.3).
+        const staffResolution = await this.staffService.resolveStaffForBooking(
+          nonTxManager,
           providerId,
           scheduledDate,
-          newStartMinutes,
-          newEndMinutes,
+          scheduledTime,
+          serviceIds,
+          serviceDurationMin,
           bufferMin,
+          requestedStaffId ?? null,
         );
+
+        if (!staffResolution.teamMode) {
+          await this.assertNoBookingConflict(
+            nonTxManager.getRepository(Booking),
+            providerId,
+            scheduledDate,
+            newStartMinutes,
+            newEndMinutes,
+            bufferMin,
+          );
+        }
 
         const bookingNumber = await this.generateBookingNumber(scheduledDate, nonTxManager);
 
@@ -569,6 +602,8 @@ export class BookingsService {
           paymentMethod: 'CASH',
           notificationsPending: false,
           notificationsError: null,
+          staffId: staffResolution.staffId,
+          requestedStaffId: staffResolution.requestedStaffId,
           ...(addressSnapshot || {}),
         });
 

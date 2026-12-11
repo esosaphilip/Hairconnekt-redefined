@@ -19,6 +19,11 @@ export class CreateBookingDto {
   @IsBoolean()
   isMobile: boolean;
 
+  /** Spec 1.0.7 §3.3 — optional preferred team member; ignored for classic providers. */
+  @IsUUID()
+  @IsOptional()
+  staffId?: string;
+
   @IsString()
   @IsOptional()
   @MaxLength(500)
