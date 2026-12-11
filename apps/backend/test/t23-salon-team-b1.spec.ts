@@ -6,7 +6,7 @@ import {
   isDatabaseAvailable,
   TestAppContext,
 } from './test-bootstrap';
-import { createTestProvider, createTestClient, futureDate } from './test-factories';
+import { createTestProvider, createTestClient, futureDate, futureDateOnWeekday } from './test-factories';
 import { Booking, BookingStatus } from '../src/entities/booking.entity';
 import { Staff } from '../src/entities/staff.entity';
 import { TimeBlock } from '../src/entities/time-block.entity';
@@ -668,7 +668,9 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
       })
       .expect(201);
 
-    const date = futureDate(7);
+    // HAI-12 #9: `futureDate(7)` can land on a Sunday (the staff does not work Sundays),
+    // which would blank the baseline. Use a working weekday instead.
+    const date = futureDateOnWeekday(3, 7);
 
     const baseline = await request(ctx.app.getHttpServer())
       .get(`/api/v1/providers/${provider.id}/slots?date=${date}`)

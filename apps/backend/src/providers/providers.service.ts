@@ -827,6 +827,17 @@ export class ProvidersService {
       throw new BadRequestException('date parameter is required (YYYY-MM-DD)');
     }
 
+    // Fix HAI-12 #6: validate the date before any dispatch. A non-`YYYY-MM-DD` string or an
+    // impossible calendar date is a 400 (never a 500 downstream). Valid dates keep the
+    // existing behaviour on both the classic and the team path.
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      throw new BadRequestException('date must be in YYYY-MM-DD format');
+    }
+    const parsedDate = new Date(`${dateStr}T00:00:00Z`);
+    if (Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== dateStr) {
+      throw new BadRequestException('date must be a valid calendar date (YYYY-MM-DD)');
+    }
+
     // New optional params are always validated, independent of the team switch
     // (spec 1.0.7 §3.2 — unknown query params stay ignored, new ones are strict).
     const serviceIds = this.staffService.parseServiceIdsParam(rawServiceIds);

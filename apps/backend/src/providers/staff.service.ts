@@ -14,7 +14,7 @@ import { AvailabilitySchedule } from '../entities/availability-schedule.entity';
 import { User } from '../entities/user.entity';
 import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
-import { TEAM_PROVIDER_TYPES, staffHoursLockKey } from './staff-constants';
+import { TEAM_PROVIDER_TYPES, staffHoursLockKey, providerDayLockKey } from './staff-constants';
 import { PublicTeamMember, isPublicProviderStatus } from './public-provider';
 import { CreateStaffDto, UpdateStaffDto, CreateStaffAbsenceDto, StaffScheduleDayDto } from './dto/staff.dto';
 
@@ -597,27 +597,49 @@ export class StaffService {
       throw new BadRequestException('Das Enddatum darf nicht vor dem Startdatum liegen.');
     }
 
-    const block = repos.timeBlock.create({
-      providerId: provider.id,
-      staffId: staff.id,
-      startDate,
-      endDate,
-      isAllDay: true,
-      reason: dto.reason,
+    // Fix HAI-12 #3: an absence may span at most 90 calendar days (inclusive).
+    const spanDays = Math.round(
+      (Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86_400_000,
+    );
+    if (spanDays > 89) {
+      throw new BadRequestException('Eine Abwesenheit darf höchstens 90 Tage umfassen.');
+    }
+
+    // Fix HAI-12 #3: take the same provider-day advisory lock the booking create uses, for
+    // every day in the range (ascending, to keep a stable order), then insert and query the
+    // conflicts inside one transaction. A booking and an absence for the same day therefore
+    // can no longer race into a silent booking on an absence day.
+    return this.staffRepo.manager.transaction(async (manager) => {
+      const txRepos = this.reposFor(manager);
+      for (let date = startDate; date <= endDate; date = this.addDays(date, 1)) {
+        // HAI-13 Fix 2: the SAME key the booking create takes (one shared builder).
+        await manager.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [
+          providerDayLockKey(provider.id, date),
+        ]);
+      }
+
+      const block = txRepos.timeBlock.create({
+        providerId: provider.id,
+        staffId: staff.id,
+        startDate,
+        endDate,
+        isAllDay: true,
+        reason: dto.reason,
+      });
+      const saved = await txRepos.timeBlock.save(block);
+
+      const conflicts = await this.findStaffBookingsInRange(staff.id, startDate, endDate, txRepos);
+
+      return {
+        id: saved.id,
+        staffId: saved.staffId,
+        startDate: saved.startDate,
+        endDate: saved.endDate,
+        isAllDay: saved.isAllDay,
+        reason: saved.reason,
+        conflicts: conflicts.map((b) => this.serializeBookingSummary(b)),
+      };
     });
-    const saved = await repos.timeBlock.save(block);
-
-    const conflicts = await this.findStaffBookingsInRange(staff.id, startDate, endDate, repos);
-
-    return {
-      id: saved.id,
-      staffId: saved.staffId,
-      startDate: saved.startDate,
-      endDate: saved.endDate,
-      isAllDay: saved.isAllDay,
-      reason: saved.reason,
-      conflicts: conflicts.map((b) => this.serializeBookingSummary(b)),
-    };
   }
 
   async deleteAbsence(userId: string, staffId: string, blockId: string): Promise<void> {
@@ -800,7 +822,8 @@ export class StaffService {
         throw new BadRequestException('serviceIds muss gültige UUIDs enthalten.');
       }
     }
-    return parts;
+    // Fix HAI-12 #7: ids are normalised to lower case so either spelling selects the same row.
+    return parts.map((part) => part.toLowerCase());
   }
 
   /** Validates the optional `staffId` query param; unknown/blank → undefined. */
@@ -809,7 +832,8 @@ export class StaffService {
     if (!isUUID(value)) {
       throw new BadRequestException('staffId muss eine gültige UUID sein.');
     }
-    return value;
+    // Fix HAI-12 #7: ids are normalised to lower case so either spelling selects the same row.
+    return value.toLowerCase();
   }
 
   private addDays(dateStr: string, days: number): string {
@@ -991,16 +1015,16 @@ export class StaffService {
     serviceIds: string[] | undefined,
     staffId: string | undefined,
   ): TeamPersonState[] {
+    // Fix HAI-12 #2: eligibility always applies first. A `staffId` must not bypass the
+    // bookable/offers-all-services filter — it only narrows an already-eligible set.
+    const eligible =
+      serviceIds && serviceIds.length
+        ? people.filter((p) => p.isBookable && serviceIds.every((id) => p.serviceIds.has(id)))
+        : people.filter((p) => p.isBookable);
     if (staffId) {
-      const person = people.find((p) => p.id === staffId);
-      return person ? [person] : [];
+      return eligible.filter((p) => p.id === staffId);
     }
-    if (serviceIds && serviceIds.length) {
-      return people.filter(
-        (p) => p.isBookable && serviceIds.every((id) => p.serviceIds.has(id)),
-      );
-    }
-    return people.filter((p) => p.isBookable);
+    return eligible;
   }
 
   /** The 30-min grid inside a person's effective window; empty when the person is closed/off. */
@@ -1024,6 +1048,9 @@ export class StaffService {
   ): boolean {
     if (person.openMin === null || person.closeMin === null) return false;
     if (person.blockedAllDay) return false;
+    // Fix HAI-12 #1: a start before the person's shift is never free (their window is
+    // the intersection of person and salon hours, so `openMin` is the shift start).
+    if (m < person.openMin) return false;
     if (m + durationMin + bufferMin > person.closeMin) return false;
     return !person.occupied.some((range) =>
       this.intervalsOverlap(m, m + durationMin + bufferMin, range.start, range.end),
@@ -1041,7 +1068,7 @@ export class StaffService {
     isToday: boolean,
     nowMinutes: number,
     repos: StaffRepos,
-  ): Promise<{ slots: TeamSlot[]; availableMinutes: number[] }> {
+  ): Promise<{ slots: TeamSlot[]; availableMinutes: number[]; hasEligible: boolean }> {
     const ctx = await this.loadTeamDayContext(provider, dateStr, opts.serviceIds, repos);
     const candidates = this.selectCandidates(ctx.people, opts.serviceIds, opts.staffId);
 
@@ -1061,7 +1088,7 @@ export class StaffService {
       return { time, startTime: time, available, isAvailable: available };
     });
 
-    return { slots, availableMinutes };
+    return { slots, availableMinutes, hasEligible: candidates.length > 0 };
   }
 
   /**
@@ -1081,6 +1108,14 @@ export class StaffService {
 
     const day = await this.computeTeamDay(provider, dateStr, opts, isToday, nowMinutes, repos);
     if (day.availableMinutes.length > 0) {
+      return { slots: day.slots };
+    }
+
+    // Fix HAI-12 #5: the next-date search can only help a new client that sent a new
+    // param (old apps discard the result) AND when at least one eligible candidate exists
+    // (with none, no later day can ever be free either — date-independent).
+    const wantsTeam = !!(opts.serviceIds && opts.serviceIds.length) || !!opts.staffId;
+    if (!wantsTeam || !day.hasEligible) {
       return { slots: day.slots };
     }
 
@@ -1112,6 +1147,8 @@ export class StaffService {
     const out: Array<{ date: string; time: string }> = [];
 
     const day = await this.computeTeamDay(provider, dateStr, opts, false, -1, repos);
+    // Fix HAI-12 #5: with no eligible candidate at all no later day can be free either.
+    if (!day.hasEligible) return out;
     for (const m of day.availableMinutes) {
       if (m <= afterMinute) continue;
       out.push({ date: dateStr, time: this.minutesToTime(m) });
@@ -1128,6 +1165,30 @@ export class StaffService {
     }
 
     return out;
+  }
+
+  /**
+   * Fix HAI-12 #4: alternatives for a slot the DB unique index rejected while the engine
+   * still considered it free (e.g. a COMPLETED row at the same slot). Runs on the injected
+   * repositories — i.e. outside the aborted create transaction. Returns `null` for classic
+   * providers, so the caller omits `alternatives` entirely.
+   */
+  async alternativesForTakenSlot(
+    providerId: string,
+    scheduledDate: string,
+    serviceIds: string[] | undefined,
+    staffId: string | undefined,
+    afterMinute: number,
+  ): Promise<Array<{ date: string; time: string }> | null> {
+    const provider = await this.providerRepo.findOne({ where: { id: providerId } });
+    if (!provider || !(await this.isTeamModeProvider(provider))) return null;
+    return this.buildAlternatives(
+      provider,
+      scheduledDate,
+      { serviceIds, staffId },
+      afterMinute,
+      this.reposFor(),
+    );
   }
 
   /**

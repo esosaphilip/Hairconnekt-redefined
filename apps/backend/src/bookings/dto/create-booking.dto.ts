@@ -1,4 +1,5 @@
 import { IsUUID, IsArray, IsString, IsBoolean, IsOptional, Matches, MaxLength, ValidateIf, IsNotEmpty } from 'class-validator';
+import { Transform } from 'class-transformer';
 
 export class CreateBookingDto {
   @IsUUID()
@@ -20,6 +21,8 @@ export class CreateBookingDto {
   isMobile: boolean;
 
   /** Spec 1.0.7 §3.3 — optional preferred team member; ignored for classic providers. */
+  // Fix HAI-12 #7: normalise to lower case so either spelling selects the same person.
+  @Transform(({ value }) => (typeof value === 'string' ? value.toLowerCase() : value))
   @IsUUID()
   @IsOptional()
   staffId?: string;

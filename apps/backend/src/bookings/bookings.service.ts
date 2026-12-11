@@ -23,6 +23,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { AccessService } from '../authorization/access.service';
 import { berlinWallClockToUtcMs, getBerlinToday } from '../common/utils/berlin-time.util';
 import { StaffService } from '../providers/staff.service';
+import { providerDayLockKey } from '../providers/staff-constants';
 import { toBookingResponse } from './booking-response.mapper';
 
 type NotificationPayload = Parameters<NotificationsService['sendToUser']>[0];
@@ -172,7 +173,9 @@ export class BookingsService {
     providerId: string,
     scheduledDate: string,
   ): Promise<void> {
-    const lockKey = `${providerId}|${scheduledDate}`;
+    // HAI-13 Fix 2: the key comes from the one shared builder (`providerDayLockKey`), also
+    // used by `createAbsence`, so both paths provably take the same advisory lock.
+    const lockKey = providerDayLockKey(providerId, scheduledDate);
     await manager.query(
       'SELECT pg_advisory_xact_lock(hashtext($1::text))',
       [lockKey],
@@ -330,16 +333,27 @@ export class BookingsService {
     scheduledDate: string,
     scheduledTime: string,
     serviceIds: string[],
+    teamMode: boolean,
+    requestedStaffId: string | null,
   ): Promise<Booking | null> {
-    const existing = await repo
+    const qb = repo
       .createQueryBuilder('booking')
       .leftJoinAndSelect('booking.services', 'service')
       .where('booking.clientId = :clientId', { clientId })
       .andWhere('booking.providerId = :providerId', { providerId })
       .andWhere('booking.scheduledDate = :scheduledDate', { scheduledDate })
       .andWhere('booking.scheduledTime = :scheduledTime', { scheduledTime })
-      .andWhere('booking.status = :status', { status: BookingStatus.PENDING })
-      .getOne();
+      .andWhere('booking.status = :status', { status: BookingStatus.PENDING });
+
+    // Fix HAI-12 #8: in team mode the replay must also match the requested person
+    // (NULL = "Keine Präferenz"). Classic providers keep the previous behaviour.
+    if (teamMode) {
+      qb.andWhere('booking.requestedStaffId IS NOT DISTINCT FROM :requestedStaffId', {
+        requestedStaffId,
+      });
+    }
+
+    const existing = await qb.getOne();
 
     if (!existing) return null;
 
@@ -351,6 +365,56 @@ export class BookingsService {
     }
 
     return existing;
+  }
+
+  /**
+   * Fix HAI-12 #4: a Postgres unique violation on either active-slot index (the engine
+   * considered the slot free but the DB disagreed) must surface as a 409, never a 500.
+   */
+  private isSlotUniqueViolation(err: unknown): boolean {
+    const e = err as
+      | { code?: string; constraint?: string; detail?: string; message?: string }
+      | null
+      | undefined;
+    if (!e || e.code !== '23505') return false;
+    const hay = `${e.constraint ?? ''} ${e.detail ?? ''} ${e.message ?? ''}`;
+    return (
+      hay.includes('uq_active_bookings_slot') || hay.includes('uq_active_bookings_staff_slot')
+    );
+  }
+
+  /**
+   * Builds the 409 for a DB-rejected slot. In team mode the body carries `alternatives`
+   * (computed on fresh connections, outside the aborted create transaction); classic
+   * providers get `SLOT_TAKEN` only.
+   */
+  private async slotConflictError(
+    providerId: string,
+    scheduledDate: string,
+    scheduledTime: string,
+    serviceIds: string[],
+    requestedStaffId: string | null,
+  ): Promise<ConflictException> {
+    let alternatives: Array<{ date: string; time: string }> | null = null;
+    try {
+      alternatives = await this.staffService.alternativesForTakenSlot(
+        providerId,
+        scheduledDate,
+        serviceIds,
+        requestedStaffId ?? undefined,
+        this.timeToMinutes(scheduledTime),
+      );
+    } catch {
+      alternatives = null;
+    }
+
+    const message =
+      'Dieser Zeitslot überschneidet sich mit einer bestehenden Buchung. Bitte wähle eine andere Zeit.';
+    return new ConflictException(
+      alternatives
+        ? { message, errorCode: 'SLOT_TAKEN', alternatives }
+        : { message, errorCode: 'SLOT_TAKEN' },
+    );
   }
 
   private async loadFullBooking(id: string): Promise<Booking | null> {
@@ -386,7 +450,7 @@ export class BookingsService {
 
     const providerData = await this.providerRepo.findOne({
       where: { id: providerId },
-      select: ['id', 'bufferMinutes', 'identityVerifiedAt'],
+      select: ['id', 'bufferMinutes', 'identityVerifiedAt', 'providerType'],
     });
     if (!providerData) {
       throw new NotFoundException('Anbieter nicht gefunden.');
@@ -399,6 +463,13 @@ export class BookingsService {
     }
 
     const bufferMin = providerData.bufferMinutes ?? 0;
+
+    // Fix HAI-12 #8: team mode decides whether the replay must also match the requested
+    // person. Normalised to lower case (NULL = "Keine Präferenz").
+    const teamMode = await this.staffService.isTeamModeProvider(providerData);
+    const normalizedRequestedStaffId = requestedStaffId
+      ? requestedStaffId.toLowerCase()
+      : null;
     const serviceDurationMin = this.sumServiceDurationMin(services);
     const newStartMinutes = this.timeToMinutes(scheduledTime);
     const newEndMinutes = newStartMinutes + serviceDurationMin + bufferMin;
@@ -469,6 +540,8 @@ export class BookingsService {
           scheduledDate,
           scheduledTime,
           serviceIds,
+          teamMode,
+          normalizedRequestedStaffId,
         );
         if (idempotentBooking) {
           await queryRunner.commitTransaction();
@@ -489,7 +562,7 @@ export class BookingsService {
           serviceIds,
           serviceDurationMin,
           bufferMin,
-          requestedStaffId ?? null,
+          normalizedRequestedStaffId,
         );
 
         if (!staffResolution.teamMode) {
@@ -530,6 +603,15 @@ export class BookingsService {
         await queryRunner.commitTransaction();
       } catch (err) {
         await queryRunner.rollbackTransaction();
+        if (this.isSlotUniqueViolation(err)) {
+          throw await this.slotConflictError(
+            providerId,
+            scheduledDate,
+            scheduledTime,
+            serviceIds,
+            normalizedRequestedStaffId,
+          );
+        }
         throw err;
       } finally {
         await queryRunner.release();
@@ -553,6 +635,8 @@ export class BookingsService {
           scheduledDate,
           scheduledTime,
           serviceIds,
+          teamMode,
+          normalizedRequestedStaffId,
         );
         if (idempotentBooking) {
           await nonTxQr.commitTransaction();
@@ -572,7 +656,7 @@ export class BookingsService {
           serviceIds,
           serviceDurationMin,
           bufferMin,
-          requestedStaffId ?? null,
+          normalizedRequestedStaffId,
         );
 
         if (!staffResolution.teamMode) {
@@ -612,6 +696,15 @@ export class BookingsService {
         await nonTxQr.commitTransaction();
       } catch (err) {
         await nonTxQr.rollbackTransaction();
+        if (this.isSlotUniqueViolation(err)) {
+          throw await this.slotConflictError(
+            providerId,
+            scheduledDate,
+            scheduledTime,
+            serviceIds,
+            normalizedRequestedStaffId,
+          );
+        }
         throw err;
       } finally {
         await nonTxQr.release();
