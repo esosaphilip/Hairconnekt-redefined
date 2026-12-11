@@ -15,6 +15,10 @@ export interface CapturedEmail {
   text?: string;
   html?: string;
   from?: string;
+  /** HAI-18: extras the staff-mail templates add (one-click unsubscribe headers). */
+  headers?: Record<string, string>;
+  /** HAI-18: base64 attachments (the `.ics` calendar file). */
+  attachments?: Array<{ name: string; content: string; contentType?: string }>;
   date: Date;
 }
 

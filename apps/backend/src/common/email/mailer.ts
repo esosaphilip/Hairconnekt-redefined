@@ -11,12 +11,23 @@ type MailerConfig = {
   fromName: string;
 };
 
+/** HAI-18 §6 rule 2: a base64 Brevo attachment (e.g. the `.ics` calendar file). */
+export type SendEmailAttachment = {
+  name: string;
+  content: string;
+  contentType?: string;
+};
+
 export type SendEmailParams = {
   to: string;
   subject: string;
   text?: string;
   html?: string;
   from?: string;
+  /** HAI-18 §6 rule 3: e.g. the one-click `List-Unsubscribe` headers. */
+  headers?: Record<string, string>;
+  /** HAI-18 §6 rule 2: additive — existing callers pass nothing and are unchanged. */
+  attachments?: SendEmailAttachment[];
 };
 
 function getConfig(): MailerConfig | null {
@@ -53,7 +64,9 @@ export async function sendEmail(params: SendEmailParams): Promise<void> {
   if (!fromEmail) return;
 
   try {
-    await getBrevoClient(config.apiKey).transactionalEmails.sendTransacEmail({
+    // HAI-18 §6 rule 2: the base payload keeps exactly its five keys for existing callers;
+    // `attachment` and `headers` are only added when a caller supplies them.
+    const payload: Record<string, unknown> = {
       sender: {
         email: fromEmail,
         name: config.fromName,
@@ -62,7 +75,14 @@ export async function sendEmail(params: SendEmailParams): Promise<void> {
       subject: params.subject,
       htmlContent: params.html,
       textContent: params.text,
-    });
+    };
+
+    if (params.headers) payload.headers = params.headers;
+    if (params.attachments) payload.attachment = params.attachments;
+
+    // The generated Brevo request type does not (yet) declare `attachment`/`headers`,
+    // so the payload is cast; the wire shape is Brevo's documented transaction payload.
+    await getBrevoClient(config.apiKey).transactionalEmails.sendTransacEmail(payload as any);
   } catch (error) {
     logger.error(
       'Brevo transactional email send failed',

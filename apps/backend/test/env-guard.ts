@@ -140,6 +140,8 @@ export function initializeTestEnvironment(): void {
     OTP_EXPIRES_MINUTES: '15',
     SALON_TEAM_MODE: 'off',
     SALON_TEAM_MODE_PROVIDER_IDS: '',
+    PUBLIC_API_BASE_URL: 'http://localhost:3000',
+    PRIVACY_URL: 'https://hairconnekt.de/datenschutz',
     BCRYPT_ROUNDS: '4', // fast rounds for fast test execution
     GEOCODING_BASE_URL: 'http://127.0.0.1:9999/search',
     GEOCODING_USER_AGENT: 'HairConnekt-Test/1.0',

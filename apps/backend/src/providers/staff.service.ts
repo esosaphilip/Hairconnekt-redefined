@@ -16,6 +16,7 @@ import { isTeamFeatureEnabled } from '../common/utils/salon-team-mode.util';
 import { getBerlinToday, getBerlinNowMinutes } from '../common/utils/berlin-time.util';
 import { TEAM_PROVIDER_TYPES, staffHoursLockKey, providerDayLockKey } from './staff-constants';
 import { PublicTeamMember, isPublicProviderStatus } from './public-provider';
+import { StaffMailService } from './staff-mail.service';
 import { CreateStaffDto, UpdateStaffDto, CreateStaffAbsenceDto, StaffScheduleDayDto } from './dto/staff.dto';
 
 interface DayHours {
@@ -108,6 +109,7 @@ export class StaffService {
     private readonly bookingRepo: Repository<Booking>,
     @InjectRepository(AvailabilitySchedule)
     private readonly availabilityRepo: Repository<AvailabilitySchedule>,
+    private readonly staffMailService: StaffMailService,
   ) {}
 
   // ── shared helpers ────────────────────────────────────────────────────────
@@ -439,7 +441,7 @@ export class StaffService {
     // Fix HAI-9 #9/#10: validation and every write share one locked transaction, so the
     // schedule is checked against salon hours that cannot change in between and a failed
     // schedule save leaves no half-created staff member behind.
-    return this.inStaffHoursTransaction(provider.id, async (repos) => {
+    const result = await this.inStaffHoursTransaction(provider.id, async (repos) => {
       const services = await this.validateServicesBelongToProvider(
         provider.id,
         dto.serviceIds,
@@ -479,8 +481,20 @@ export class StaffService {
 
       await this.saveStaffSchedule(saved.id, dto.schedule, repos);
 
-      return this.getStaffItem(provider.id, saved.id, repos);
+      return {
+        item: await this.getStaffItem(provider.id, saved.id, repos),
+        // HAI-18 §5: the info mail goes out once when an e-mail + consent is first saved.
+        infoMail: saved.email
+          ? { staffId: saved.id, to: saved.email, displayName: saved.displayName }
+          : null,
+      };
     });
+
+    if (result.infoMail) {
+      await this.staffMailService.sendInfoMail({ providerId: provider.id, ...result.infoMail });
+    }
+
+    return result.item;
   }
 
   async updateStaff(
@@ -492,8 +506,11 @@ export class StaffService {
     this.assertFeatureEnabled(provider);
 
     // Fix HAI-9 #9: validation and every write share one locked transaction.
-    return this.inStaffHoursTransaction(provider.id, async (repos) => {
+    const result = await this.inStaffHoursTransaction(provider.id, async (repos) => {
       const staff = await this.findStaffOrFail(provider.id, staffId, repos);
+      // HAI-18 §5: the info mail goes out on the first save of an e-mail + consent and on
+      // an explicit re-confirmation, but never on a plain edit.
+      let sendInfo = false;
 
       // Validate everything first, then persist.
       let services: Service[] | undefined;
@@ -534,6 +551,7 @@ export class StaffService {
           if (dto.emailConsent === true) {
             staff.emailConsentAt = new Date();
             staff.emailOptOutAt = null;
+            sendInfo = true;
           }
         } else {
           // New e-mail → requires consent.
@@ -545,6 +563,7 @@ export class StaffService {
           staff.email = email;
           staff.emailConsentAt = new Date();
           staff.emailOptOutAt = null;
+          sendInfo = true;
         }
       }
       if (services !== undefined) {
@@ -557,8 +576,20 @@ export class StaffService {
         await this.saveStaffSchedule(staff.id, dto.schedule, repos);
       }
 
-      return this.getStaffItem(provider.id, staff.id, repos);
+      return {
+        item: await this.getStaffItem(provider.id, staff.id, repos),
+        infoMail:
+          sendInfo && staff.email
+            ? { staffId: staff.id, to: staff.email, displayName: staff.displayName }
+            : null,
+      };
     });
+
+    if (result.infoMail) {
+      await this.staffMailService.sendInfoMail({ providerId: provider.id, ...result.infoMail });
+    }
+
+    return result.item;
   }
 
   async deleteStaff(userId: string, staffId: string): Promise<{ deleted: true }> {

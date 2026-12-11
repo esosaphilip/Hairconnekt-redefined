@@ -15,6 +15,8 @@ import { ProvidersController } from './providers.controller';
 import { ProvidersService } from './providers.service';
 import { StaffController } from './staff.controller';
 import { StaffService } from './staff.service';
+import { StaffMailController } from './staff-mail.controller';
+import { StaffMailService } from './staff-mail.service';
 import { GeocodingModule } from '../common/geocoding/geocoding.module';
 
 @Module({
@@ -34,8 +36,8 @@ import { GeocodingModule } from '../common/geocoding/geocoding.module';
     ]),
     GeocodingModule,
   ],
-  controllers: [ProvidersController, StaffController],
-  providers: [ProvidersService, StaffService],
-  exports: [ProvidersService, StaffService],
+  controllers: [ProvidersController, StaffController, StaffMailController],
+  providers: [ProvidersService, StaffService, StaffMailService],
+  exports: [ProvidersService, StaffService, StaffMailService],
 })
 export class ProvidersModule {}
