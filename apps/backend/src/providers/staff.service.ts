@@ -33,6 +33,17 @@ export interface StaffBookingSummary {
   services: string[];
 }
 
+/** One row of the admin panel's read-only team view (HAI-23 / spec §7). */
+export interface AdminTeamMember {
+  id: string;
+  displayName: string;
+  isOwner: boolean;
+  isBookable: boolean;
+  servicesCount: number;
+  emailStatus: 'none' | 'active' | 'off';
+  upcomingBookingCount: number;
+}
+
 /** The repositories a staff/hours write runs with — the transaction's manager, or the injected ones. */
 interface StaffRepos {
   staff: Repository<Staff>;
@@ -734,6 +745,50 @@ export class StaffService {
     const bookable = teamMode && readyStaff;
 
     return { featureEnabled, teamMode, bookable, missing };
+  }
+
+  /**
+   * HAI-23 / spec §7: the admin panel's read-only team view for one provider.
+   * `teamMode` reuses the ONE team-mode rule (`isTeamModeProvider`); `team` lists
+   * every non-deleted staff row (owner first, then `sortOrder`, then name) with a
+   * 3-state `emailStatus` — never the address, consent or opt-out data.
+   */
+  async getAdminTeam(providerId: string): Promise<{
+    teamMode: boolean;
+    team: AdminTeamMember[];
+  }> {
+    const provider = await this.providerRepo.findOne({ where: { id: providerId } });
+    if (!provider) return { teamMode: false, team: [] };
+
+    const repos = this.reposFor();
+    const teamMode = await this.isTeamModeProvider(provider, repos);
+
+    const staffList = await repos.staff.find({
+      where: { providerId },
+      relations: ['services'],
+    });
+
+    const today = getBerlinToday();
+    const sorted = [...staffList].sort(
+      (a, b) =>
+        Number(b.isOwner) - Number(a.isOwner) ||
+        a.sortOrder - b.sortOrder ||
+        a.displayName.localeCompare(b.displayName),
+    );
+
+    const team = await Promise.all(
+      sorted.map(async (staff) => ({
+        id: staff.id,
+        displayName: staff.displayName,
+        isOwner: staff.isOwner,
+        isBookable: staff.isBookable,
+        servicesCount: (staff.services ?? []).length,
+        emailStatus: this.emailStatus(staff),
+        upcomingBookingCount: await this.countFutureStaffBookings(staff.id, today, repos),
+      })),
+    );
+
+    return { teamMode, team };
   }
 
   /**

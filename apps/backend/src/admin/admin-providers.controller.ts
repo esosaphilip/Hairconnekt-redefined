@@ -23,6 +23,7 @@ import type { Request, Response } from 'express';
 import { R2Service } from '../common/storage/r2.service';
 import { AuditService } from '../audit/audit.service';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { StaffService } from '../providers/staff.service';
 
 type AuthRequest = Request & { user: { sub?: string; id?: string; role?: string } };
 
@@ -39,6 +40,7 @@ export class AdminProvidersController {
     private readonly notificationsService: NotificationsService,
     private readonly r2Service: R2Service,
     private readonly auditService: AuditService,
+    private readonly staffService: StaffService,
   ) {}
 
   private async assertUserEmailVerified(userId: string) {
@@ -179,7 +181,12 @@ export class AdminProvidersController {
       .getRawOne();
 
     if (!row) throw new NotFoundException('Provider not found');
-    return ProviderAdminDto.fromRaw(row);
+    const dto = ProviderAdminDto.fromRaw(row);
+    // HAI-23: additive, read-only team view (reuses the ONE team-mode rule).
+    const team = await this.staffService.getAdminTeam(dto.id);
+    dto.teamMode = team.teamMode;
+    dto.team = team.team;
+    return dto;
   }
 
   @Get(':id/id-document')

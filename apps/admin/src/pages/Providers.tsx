@@ -26,6 +26,13 @@ import { formatDeDate, identityMethodLabel } from '../utils/identity';
 
 type ConfirmKind = 'approve' | null;
 
+/** HAI-23: the 3-state e-mail indicator — never the address itself. */
+const teamEmailLabel = (status: 'none' | 'active' | 'off' | undefined): string => {
+  if (status === 'active') return 'ja';
+  if (status === 'off') return 'aus';
+  return 'nein';
+};
+
 export default function Providers() {
   const toast = useToasts();
   const [providers, setProviders] = useState<AdminProvider[]>([]);
@@ -616,6 +623,68 @@ export default function Providers() {
                     : '18+ bestätigt: Nein (ältere App-Version oder nicht angehakt)'}
                 </p>
               </div>
+
+              {selectedProvider.team && selectedProvider.team.length > 0 && (
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <h3
+                    style={{
+                      fontSize: '0.875rem',
+                      color: 'var(--text-muted)',
+                      textTransform: 'uppercase',
+                      marginBottom: '0.5rem',
+                    }}
+                  >
+                    Team
+                  </h3>
+                  <p style={{ marginBottom: '0.5rem' }}>
+                    <strong>Team-Modus:</strong> {selectedProvider.teamMode ? 'an' : 'aus'}
+                  </p>
+                  <table
+                    style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.875rem' }}
+                  >
+                    <thead>
+                      <tr style={{ textAlign: 'left', color: 'var(--text-muted)' }}>
+                        <th style={{ padding: '0.4rem 0.5rem' }}>Name</th>
+                        <th style={{ padding: '0.4rem 0.5rem' }}>Buchbar</th>
+                        <th style={{ padding: '0.4rem 0.5rem' }}>Services</th>
+                        <th style={{ padding: '0.4rem 0.5rem' }}>E-Mail</th>
+                        <th style={{ padding: '0.4rem 0.5rem' }}>Kommende Termine</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selectedProvider.team.map((member) => (
+                        <tr key={member.id} style={{ borderTop: '1px solid var(--border)' }}>
+                          <td style={{ padding: '0.4rem 0.5rem' }}>
+                            {member.displayName}
+                            {member.isOwner && (
+                              <span
+                                style={{
+                                  marginLeft: 6,
+                                  backgroundColor: '#E8F5E9',
+                                  color: '#2E7D32',
+                                  fontSize: 11,
+                                  padding: '2px 6px',
+                                  borderRadius: 4,
+                                }}
+                              >
+                                Inhaber:in
+                              </span>
+                            )}
+                          </td>
+                          <td style={{ padding: '0.4rem 0.5rem' }}>
+                            {member.isBookable ? 'ja' : 'nein'}
+                          </td>
+                          <td style={{ padding: '0.4rem 0.5rem' }}>{member.servicesCount}</td>
+                          <td style={{ padding: '0.4rem 0.5rem' }}>
+                            {teamEmailLabel(member.emailStatus)}
+                          </td>
+                          <td style={{ padding: '0.4rem 0.5rem' }}>{member.upcomingBookingCount}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
             <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
