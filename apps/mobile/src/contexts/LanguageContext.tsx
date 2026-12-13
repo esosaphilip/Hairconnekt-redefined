@@ -2,11 +2,14 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import * as Sentry from '@sentry/react-native';
 import { tokenStorage } from '@/utils/token-storage';
+import { TEAM_OWNER_TRANSLATIONS } from './translations/teamOwner';
+import { TEAM_OWNER_BOOKINGS_TRANSLATIONS } from './translations/teamOwnerBookings';
+import { TEAM_CLIENT_TRANSLATIONS } from './translations/teamClient';
 
-// ─── Translation dictionary ───────────────────────────────────────────────────
+// ─── Base translation dictionary ──────────────────────────────────────────────
 // Add every user-facing string here. Key = constant identifier.
 // DE = German (default). EN = English.
-export const TRANSLATIONS = {
+export const BASE_TRANSLATIONS = {
   loading: { de: 'Lädt...', en: 'Loading...' },
   save: { de: 'Speichern', en: 'Save' },
   cancel: { de: 'Abbrechen', en: 'Cancel' },
@@ -890,6 +893,15 @@ export const TRANSLATIONS = {
     en: 'You pay nothing for the first 6 months. We will let you know in good time before anything changes.',
   },
   providerRegisterStep3ServicesRequired: { de: 'Bitte wähle mindestens einen Service aus.', en: 'Please select at least one service.' },
+
+} as const;
+
+// 1.0.7 Salon — the shipped dictionary: the base copy plus the dedicated team modules.
+export const TRANSLATIONS = {
+  ...BASE_TRANSLATIONS,
+  ...TEAM_OWNER_TRANSLATIONS,
+  ...TEAM_OWNER_BOOKINGS_TRANSLATIONS,
+  ...TEAM_CLIENT_TRANSLATIONS,
 } as const;
 
 export type TranslationKey = keyof typeof TRANSLATIONS;

@@ -152,8 +152,9 @@ describe('T22 static checks for fee wording removal', () => {
     expect(providerAppt.includes("'cancelProviderNoteUrgent'") || providerAppt.includes('"cancelProviderNoteUrgent"')).toBe(true);
   });
 
+  // 1.0.7 moved the literal key/value copy into BASE_TRANSLATIONS (TRANSLATIONS is now a spread).
   const translationsBlock = lang.slice(
-    lang.indexOf('export const TRANSLATIONS = {'),
+    lang.indexOf('export const BASE_TRANSLATIONS = {'),
     lang.lastIndexOf('} as const;'),
   );
 
