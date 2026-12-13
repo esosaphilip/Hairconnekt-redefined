@@ -1,6 +1,7 @@
 // apps/mobile/src/types/team.ts
 // 1.0.7 Salon & Barbershop — team mode contracts.
 // Shapes mirror the backend responses exactly (see apps/backend/src/providers/staff.service.ts).
+import type { BookingResponseDto } from '@hairconnekt/types';
 
 export type EmailStatus = 'none' | 'active' | 'off';
 
@@ -177,3 +178,46 @@ export type TeamErrorCode =
   | 'VALIDATION'
   | 'UNKNOWN'
   | 'NETWORK';
+
+// ─── Bookings (1.0.7 §3.2/§3.3) ──────────────────────────────────────────────
+
+/** Assigned team member on a booking (backend `booking-response.mapper.ts`). */
+export interface BookingStaffRef {
+  id: string;
+  displayName: string | null;
+  avatarUrl: string | null;
+}
+
+/** Provider-facing booking (list + detail): the resolved member and the raw requested id. */
+export interface ProviderBooking extends BookingResponseDto {
+  staff: BookingStaffRef | null;
+  requestedStaffId: string | null;
+}
+
+/** Client-facing booking: the resolved member only; raw staff ids are never exposed. */
+export interface ClientBooking extends BookingResponseDto {
+  staff: BookingStaffRef | null;
+}
+
+/** One entry of the bulk-complete result (`bookings.service.ts:1906-1909`). */
+export type BulkCompleteItem =
+  | { bookingId: string; result: 'completed' }
+  | { bookingId: string; error: 'NOT_FOUND' | 'INVALID_STATUS' | 'ERROR' };
+
+/** Response of `POST /providers/me/bookings/complete` (`bookings.service.ts:1932`). */
+export interface BulkCompleteResult {
+  results: BulkCompleteItem[];
+}
+
+/** Availability update response (`providers.service.ts:490-505`); team mode adds `clippedStaff`. */
+export interface AvailabilityUpdateResponse {
+  schedule: Array<{
+    dayOfWeek: number;
+    isOpen: boolean;
+    openTime: string | null;
+    closeTime: string | null;
+  }>;
+  bufferMinutes: number;
+  /** Staff whose working days were clipped to the new salon hours (team mode only). */
+  clippedStaff?: Array<{ id: string; displayName: string }>;
+}

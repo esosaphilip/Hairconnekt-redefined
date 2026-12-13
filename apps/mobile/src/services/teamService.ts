@@ -3,27 +3,30 @@
 import { apiFetch, apiJson } from './apiClient';
 import type {
   AcceptBookingInput,
+  BulkCompleteResult,
+  ClientBooking,
   CreateAbsenceInput,
   CreateBookingInput,
   CreateStaffInput,
   GetSlotsOptions,
   ListPublicStaffOptions,
+  ProviderBooking,
   PublicStaffListItem,
   SetupStatus,
   SlotsResponse,
   Staff,
   StaffAbsence,
+  StaffBookingSummary,
   UpdateStaffInput,
 } from '@/types/team';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
-type ApiRecord = Record<string, unknown>;
 
 /** Absence creation result, including the conflicts the backend detected. */
 export interface CreatedAbsence extends StaffAbsence {
   staffId: string;
   isAllDay: boolean;
-  conflicts: Array<{ date: string; time: string }>;
+  conflicts: StaffBookingSummary[];
 }
 
 // ─── Owner: staff management ──────────────────────────────────────────────────
@@ -86,8 +89,8 @@ export async function getSetupStatus(): Promise<SetupStatus> {
 export async function acceptBooking(
   bookingId: string,
   input: AcceptBookingInput = {},
-): Promise<ApiRecord> {
-  return apiJson<ApiRecord>(`/bookings/${bookingId}/accept`, {
+): Promise<ProviderBooking> {
+  return apiJson<ProviderBooking>(`/bookings/${bookingId}/accept`, {
     auth: true,
     method: 'PATCH',
     headers: JSON_HEADERS,
@@ -98,8 +101,8 @@ export async function acceptBooking(
 export async function reassignBookingStaff(
   bookingId: string,
   staffId: string,
-): Promise<ApiRecord> {
-  return apiJson<ApiRecord>(`/providers/me/bookings/${bookingId}/staff`, {
+): Promise<ProviderBooking> {
+  return apiJson<ProviderBooking>(`/providers/me/bookings/${bookingId}/staff`, {
     auth: true,
     method: 'PATCH',
     headers: JSON_HEADERS,
@@ -107,8 +110,8 @@ export async function reassignBookingStaff(
   });
 }
 
-export async function bulkCompleteBookings(bookingIds: string[]): Promise<ApiRecord> {
-  return apiJson<ApiRecord>('/providers/me/bookings/complete', {
+export async function bulkCompleteBookings(bookingIds: string[]): Promise<BulkCompleteResult> {
+  return apiJson<BulkCompleteResult>('/providers/me/bookings/complete', {
     auth: true,
     method: 'POST',
     headers: JSON_HEADERS,
@@ -148,8 +151,8 @@ export async function getSlots(
 
 // ─── Client: booking creation ─────────────────────────────────────────────────
 
-export async function createBooking(input: CreateBookingInput): Promise<ApiRecord> {
-  return apiJson<ApiRecord>('/bookings', {
+export async function createBooking(input: CreateBookingInput): Promise<ClientBooking> {
+  return apiJson<ClientBooking>('/bookings', {
     auth: true,
     method: 'POST',
     headers: JSON_HEADERS,

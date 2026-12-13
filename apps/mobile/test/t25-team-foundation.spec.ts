@@ -25,6 +25,17 @@ import { TRANSLATIONS, BASE_TRANSLATIONS } from '../src/contexts/LanguageContext
 import { TEAM_OWNER_TRANSLATIONS } from '../src/contexts/translations/teamOwner';
 import { TEAM_OWNER_BOOKINGS_TRANSLATIONS } from '../src/contexts/translations/teamOwnerBookings';
 import { TEAM_CLIENT_TRANSLATIONS } from '../src/contexts/translations/teamClient';
+import type { CreatedAbsence } from '../src/services/teamService';
+import type {
+  BookingStaffRef,
+  BulkCompleteResult,
+  ClientBooking,
+  ProviderBooking,
+  StaffBookingSummary,
+} from '../src/types/team';
+import type { BookingResponseDto } from '@hairconnekt/types';
+import * as fs from 'fs';
+import * as path from 'path';
 
 jest.mock('../src/services/apiClient', () => {
   const actual = jest.requireActual('../src/services/apiClient');
@@ -519,6 +530,22 @@ describe('T25 translation files: wired, no overlapping keys', () => {
     }
   });
 
+  it('teamOwner holds exactly the e-mail-status keys used by M0 code, nothing else', () => {
+    expect(Object.keys(TEAM_OWNER_TRANSLATIONS).sort()).toEqual([
+      'teamEmailStatusActive',
+      'teamEmailStatusNone',
+      'teamEmailStatusOff',
+    ]);
+  });
+
+  it('teamOwnerBookings is intentionally empty in M0 (copy comes from the design later)', () => {
+    expect(Object.keys(TEAM_OWNER_BOOKINGS_TRANSLATIONS)).toEqual([]);
+  });
+
+  it('teamClient is intentionally empty in M0 (copy comes from the design later)', () => {
+    expect(Object.keys(TEAM_CLIENT_TRANSLATIONS)).toEqual([]);
+  });
+
   it('any key defined in a team translation object is typed (TranslationKey covers it)', () => {
     // Compile-time proof: TRANSLATIONS keys are a superset of every team key.
     const allTeamKeys = [
@@ -527,5 +554,139 @@ describe('T25 translation files: wired, no overlapping keys', () => {
       ...keysOf(TEAM_CLIENT_TRANSLATIONS),
     ] as Array<keyof typeof TRANSLATIONS>;
     expect(allTeamKeys.length).toBeGreaterThan(0);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8. Type contract: CreatedAbsence.conflicts quotes serializeBookingSummary (fix 1)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T25 CreatedAbsence.conflicts is StaffBookingSummary[] (fix 1)', () => {
+  it('accepts the serializeBookingSummary shape', () => {
+    const summary: StaffBookingSummary = {
+      id: 'bk-1',
+      date: '2026-12-20',
+      time: '10:00',
+      clientDisplayName: 'Anna K.',
+      services: ['Waschen', 'Schnitt'],
+    };
+    const created: CreatedAbsence = {
+      id: 'ab-1',
+      staffId: 'st-1',
+      startDate: '2026-12-21',
+      endDate: '2027-01-05',
+      reason: 'Urlaub',
+      isAllDay: true,
+      conflicts: [summary],
+    };
+    expect(created.conflicts[0].services).toEqual(['Waschen', 'Schnitt']);
+    expect(created.conflicts[0].clientDisplayName).toBe('Anna K.');
+  });
+
+  it('rejects a bare { date, time }[] conflict', () => {
+    const created: CreatedAbsence = {
+      id: 'ab-1',
+      staffId: 'st-1',
+      startDate: '2026-12-21',
+      endDate: '2027-01-05',
+      reason: 'Urlaub',
+      isAllDay: true,
+      // @ts-expect-error conflicts must be StaffBookingSummary[], not { date, time }[]
+      conflicts: [{ date: '2026-12-20', time: '10:00' }],
+    };
+    expect(created.staffId).toBe('st-1');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. Type contract: provider/client booking staff fields (fixes 2–3)
+// ─────────────────────────────────────────────────────────────────────────────
+const baseBooking: BookingResponseDto = {
+  id: 'bk-1',
+  bookingNumber: 'HC-20261218-0001',
+  status: 'CONFIRMED',
+  isMobile: false,
+  scheduledDate: '2026-12-18',
+  scheduledTime: '10:00',
+  totalPrice: 49,
+  paymentMethod: 'cash',
+  paymentStatus: 'pending',
+  platformFeePercent: 5,
+  platformFeeAmount: 2.45,
+  providerPayout: 46.55,
+  provider: { id: 'pr-1', businessName: 'Salon A', city: 'Berlin' },
+  client: { id: 'cl-1', firstName: 'Anna', lastName: 'K.', isVerified: true, totalBookings: 3 },
+  services: [{ id: 'sv-1', name: 'Schnitt', price: 49, durationMin: 30 }],
+  createdAt: '2026-12-14T09:00:00.000Z',
+  updatedAt: '2026-12-14T09:00:00.000Z',
+};
+
+describe('T25 booking staff fields quote booking-response.mapper.ts (fixes 2–3)', () => {
+  it('BookingStaffRef matches the mapper allowlist', () => {
+    const ref: BookingStaffRef = { id: 'st-1', displayName: 'Anna', avatarUrl: null };
+    expect(ref).toEqual({ id: 'st-1', displayName: 'Anna', avatarUrl: null });
+  });
+
+  it('a provider booking carries staff + requestedStaffId', () => {
+    const booking: ProviderBooking = {
+      ...baseBooking,
+      staff: { id: 'st-1', displayName: 'Anna', avatarUrl: null },
+      requestedStaffId: 'st-1',
+    };
+    expect(booking.requestedStaffId).toBe('st-1');
+    expect(booking.staff?.id).toBe('st-1');
+  });
+
+  it('a provider booking must expose requestedStaffId', () => {
+    const booking: ProviderBooking = {
+      ...baseBooking,
+      staff: null,
+      // @ts-expect-error provider bookings always expose requestedStaffId
+      requestedStaffId: undefined,
+    };
+    expect(booking.staff).toBeNull();
+  });
+
+  it('a client booking carries staff but never a raw requestedStaffId', () => {
+    const booking: ClientBooking = { ...baseBooking, staff: null };
+    expect(booking.staff).toBeNull();
+    // @ts-expect-error clients never receive requestedStaffId
+    expect(booking.requestedStaffId).toBeUndefined();
+  });
+
+  it('the bulk-complete result is a discriminated union', () => {
+    const result: BulkCompleteResult = {
+      results: [
+        { bookingId: 'bk-1', result: 'completed' },
+        { bookingId: 'bk-2', error: 'NOT_FOUND' },
+        { bookingId: 'bk-3', error: 'INVALID_STATUS' },
+        { bookingId: 'bk-4', error: 'ERROR' },
+      ],
+    };
+    expect(result.results.filter((entry) => 'result' in entry)).toHaveLength(1);
+  });
+
+  it('the bulk-complete result rejects an unknown error code', () => {
+    const result: BulkCompleteResult = {
+      results: [
+        // @ts-expect-error only NOT_FOUND | INVALID_STATUS | ERROR are valid
+        { bookingId: 'bk-9', error: 'TIMEOUT' },
+      ],
+    };
+    expect(result.results).toHaveLength(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 10. useSetupStatus delegates to the team service (fix 5)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T25 useSetupStatus delegates to teamService.getSetupStatus (fix 5)', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/hooks/useSetupStatus.ts'), 'utf8');
+
+  it('imports getSetupStatus from the team service', () => {
+    expect(source).toContain("import { getSetupStatus } from '@/services/teamService'");
+  });
+
+  it('no longer calls apiJson directly for the setup-status route', () => {
+    expect(source).not.toContain("'/providers/me/setup-status'");
   });
 });

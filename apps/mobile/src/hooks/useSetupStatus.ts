@@ -2,7 +2,8 @@
 // Loads the team setup status for the signed-in provider and fails closed.
 import { useCallback, useState } from 'react';
 import { useFocusEffect } from 'expo-router';
-import { ApiError, apiJson } from '@/services/apiClient';
+import { ApiError } from '@/services/apiClient';
+import { getSetupStatus } from '@/services/teamService';
 import type { SetupStatus } from '@/types/team';
 
 const DISABLED_STATUS: SetupStatus = {
@@ -35,7 +36,7 @@ export function useSetupStatus(): UseSetupStatusResult {
       const run = async () => {
         setLoading(true);
         try {
-          const data = await apiJson<SetupStatus>('/providers/me/setup-status', { auth: true });
+          const data = await getSetupStatus();
           if (cancelled) return;
           setStatus({
             featureEnabled: Boolean(data.featureEnabled),
