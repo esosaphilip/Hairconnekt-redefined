@@ -46,8 +46,12 @@ export default function Providers() {
   const [promptSuspend, setPromptSuspend] = useState<string | null>(null);
   const [alertError, setAlertError] = useState<{ title: string; message: string } | null>(null);
   const [identityBusy, setIdentityBusy] = useState(false);
+  const [teamLoading, setTeamLoading] = useState(false);
+  const [teamError, setTeamError] = useState(false);
 
   const providerDetailsRef = useRef<HTMLDivElement | null>(null);
+  /** Monotonic counter so only the newest detail request may touch the state (HAI-24). */
+  const detailRequestRef = useRef(0);
   useDialogLifecycle(selectedProvider !== null, () => setSelectedProvider(null), providerDetailsRef);
 
   const normalizeStatus = (status?: string | null): ProviderStatus | '' => {
@@ -167,6 +171,32 @@ export default function Providers() {
       const detail = formatApiError(err);
       setAlertError({ title: 'Sperrung fehlgeschlagen', message: detail });
     }
+  };
+
+  // ---------------------------------------------------------------------------
+  // HAI-24: open the modal immediately with the list row (which has no team),
+  // then load the full detail and swap it in so the Team section renders.
+  // ---------------------------------------------------------------------------
+  const openProviderDetails = (p: AdminProvider) => {
+    setSelectedProvider(p);
+    setTeamLoading(true);
+    setTeamError(false);
+    const requestId = ++detailRequestRef.current;
+    void (async () => {
+      try {
+        const fresh = await getProviderById(p.id);
+        // A newer open (higher id) makes this response obsolete — discard it.
+        if (detailRequestRef.current !== requestId) return;
+        setTeamLoading(false);
+        // Never show provider A's data in provider B's modal (or after closing):
+        // only replace when the still-selected provider matches the response.
+        setSelectedProvider((current) => (current && current.id === fresh.id ? fresh : current));
+      } catch {
+        if (detailRequestRef.current !== requestId) return;
+        setTeamLoading(false);
+        setTeamError(true);
+      }
+    })();
   };
 
   // ---------------------------------------------------------------------------
@@ -294,7 +324,7 @@ export default function Providers() {
                 return (
                   <tr
                     key={p.id}
-                    onClick={() => setSelectedProvider(p)}
+                    onClick={() => openProviderDetails(p)}
                     style={{ cursor: 'pointer' }}
                     className="hover:bg-slate-50"
                   >
@@ -624,7 +654,9 @@ export default function Providers() {
                 </p>
               </div>
 
-              {selectedProvider.team && selectedProvider.team.length > 0 && (
+              {(teamLoading ||
+                teamError ||
+                (selectedProvider.team && selectedProvider.team.length > 0)) && (
                 <div style={{ gridColumn: '1 / -1' }}>
                   <h3
                     style={{
@@ -636,53 +668,63 @@ export default function Providers() {
                   >
                     Team
                   </h3>
-                  <p style={{ marginBottom: '0.5rem' }}>
-                    <strong>Team-Modus:</strong> {selectedProvider.teamMode ? 'an' : 'aus'}
-                  </p>
-                  <table
-                    style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.875rem' }}
-                  >
-                    <thead>
-                      <tr style={{ textAlign: 'left', color: 'var(--text-muted)' }}>
-                        <th style={{ padding: '0.4rem 0.5rem' }}>Name</th>
-                        <th style={{ padding: '0.4rem 0.5rem' }}>Buchbar</th>
-                        <th style={{ padding: '0.4rem 0.5rem' }}>Services</th>
-                        <th style={{ padding: '0.4rem 0.5rem' }}>E-Mail</th>
-                        <th style={{ padding: '0.4rem 0.5rem' }}>Kommende Termine</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {selectedProvider.team.map((member) => (
-                        <tr key={member.id} style={{ borderTop: '1px solid var(--border)' }}>
-                          <td style={{ padding: '0.4rem 0.5rem' }}>
-                            {member.displayName}
-                            {member.isOwner && (
-                              <span
-                                style={{
-                                  marginLeft: 6,
-                                  backgroundColor: '#E8F5E9',
-                                  color: '#2E7D32',
-                                  fontSize: 11,
-                                  padding: '2px 6px',
-                                  borderRadius: 4,
-                                }}
-                              >
-                                Inhaber:in
-                              </span>
-                            )}
-                          </td>
-                          <td style={{ padding: '0.4rem 0.5rem' }}>
-                            {member.isBookable ? 'ja' : 'nein'}
-                          </td>
-                          <td style={{ padding: '0.4rem 0.5rem' }}>{member.servicesCount}</td>
-                          <td style={{ padding: '0.4rem 0.5rem' }}>
-                            {teamEmailLabel(member.emailStatus)}
-                          </td>
-                          <td style={{ padding: '0.4rem 0.5rem' }}>{member.upcomingBookingCount}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                  {teamLoading ? (
+                    <LoadingSpinner label="Team wird geladen …" />
+                  ) : teamError ? (
+                    <PageError message="Team konnte nicht geladen werden." />
+                  ) : (
+                    <>
+                      <p style={{ marginBottom: '0.5rem' }}>
+                        <strong>Team-Modus:</strong> {selectedProvider.teamMode ? 'an' : 'aus'}
+                      </p>
+                      <table
+                        style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.875rem' }}
+                      >
+                        <thead>
+                          <tr style={{ textAlign: 'left', color: 'var(--text-muted)' }}>
+                            <th style={{ padding: '0.4rem 0.5rem' }}>Name</th>
+                            <th style={{ padding: '0.4rem 0.5rem' }}>Buchbar</th>
+                            <th style={{ padding: '0.4rem 0.5rem' }}>Services</th>
+                            <th style={{ padding: '0.4rem 0.5rem' }}>E-Mail</th>
+                            <th style={{ padding: '0.4rem 0.5rem' }}>Kommende Termine</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(selectedProvider.team ?? []).map((member) => (
+                            <tr key={member.id} style={{ borderTop: '1px solid var(--border)' }}>
+                              <td style={{ padding: '0.4rem 0.5rem' }}>
+                                {member.displayName}
+                                {member.isOwner && (
+                                  <span
+                                    style={{
+                                      marginLeft: 6,
+                                      backgroundColor: '#E8F5E9',
+                                      color: '#2E7D32',
+                                      fontSize: 11,
+                                      padding: '2px 6px',
+                                      borderRadius: 4,
+                                    }}
+                                  >
+                                    Inhaber:in
+                                  </span>
+                                )}
+                              </td>
+                              <td style={{ padding: '0.4rem 0.5rem' }}>
+                                {member.isBookable ? 'ja' : 'nein'}
+                              </td>
+                              <td style={{ padding: '0.4rem 0.5rem' }}>{member.servicesCount}</td>
+                              <td style={{ padding: '0.4rem 0.5rem' }}>
+                                {teamEmailLabel(member.emailStatus)}
+                              </td>
+                              <td style={{ padding: '0.4rem 0.5rem' }}>
+                                {member.upcomingBookingCount}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </>
+                  )}
                 </div>
               )}
             </div>
