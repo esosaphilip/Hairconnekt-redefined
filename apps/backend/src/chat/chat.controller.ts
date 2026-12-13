@@ -24,7 +24,7 @@ import { User } from '../entities/user.entity';
 import { ChatService } from './chat.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { SendMessageDto } from './dto/send-message.dto';
-import { SkipThrottle, Throttle } from '@nestjs/throttler';
+import { Throttle, hours, minutes } from '@nestjs/throttler';
 import { ensureAllowedChatMediaUpload } from '../common/files/file-validation';
 
 @Controller('chat')
@@ -54,27 +54,24 @@ export class ChatController {
   }
 
   @Post('conversations')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
-  @Throttle({ default: { limit: 30, ttl: 60 * 60 } })
+  @Throttle({ user: { limit: 30, ttl: hours(1) } })
   @HttpCode(HttpStatus.CREATED)
   async createConversation(@CurrentUser() user: User, @Body() dto: CreateConversationDto) {
     return this.chatService.createOrGetConversation(user.id, dto.recipientId);
   }
 
   @Post('conversations/:id/messages')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
-  @Throttle({ default: { limit: 60, ttl: 60 } })
+  @Throttle({ user: { limit: 60, ttl: minutes(1) } })
   @HttpCode(HttpStatus.CREATED)
   async sendMessage(@CurrentUser() user: User, @Param('id') id: string, @Body() dto: SendMessageDto) {
     return this.chatService.sendMessage(user.id, id, dto.content);
   }
 
   @Post('conversations/:id/messages/media')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
-  @Throttle({ default: { limit: 30, ttl: 60 } })
+  @Throttle({ user: { limit: 30, ttl: minutes(1) } })
   @UseInterceptors(
     FileInterceptor('chatMedia', {
       storage: memoryStorage(),

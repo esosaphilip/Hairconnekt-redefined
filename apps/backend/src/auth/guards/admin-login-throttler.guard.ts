@@ -1,8 +1,19 @@
 import { Injectable, ExecutionContext } from '@nestjs/common';
-import { ThrottlerGuard, ThrottlerLimitDetail } from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerLimitDetail, ThrottlerRequest } from '@nestjs/throttler';
 
+/**
+ * HAI-22 / BUG-107 review — Problem 2. Handles only the `admin` throttler and
+ * lets `ip`/`user` pass through untouched (see `IpThrottlerGuard`).
+ */
 @Injectable()
 export class AdminLoginThrottlerGuard extends ThrottlerGuard {
+  protected async handleRequest(requestProps: ThrottlerRequest): Promise<boolean> {
+    if (requestProps.throttler.name !== 'admin') {
+      return true;
+    }
+    return super.handleRequest(requestProps);
+  }
+
   protected async getTracker(req: Record<string, any>): Promise<string> {
     const rawIdentifier = req?.body?.identifier;
     const normalizedIdentifier =

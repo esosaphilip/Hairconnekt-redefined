@@ -15,7 +15,7 @@ import { EmailVerifiedGuard } from '../auth/guards/email-verified.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from '../entities/user.entity';
 import { UserThrottlerGuard } from '../auth/guards/user-throttler.guard';
-import { SkipThrottle, Throttle } from '@nestjs/throttler';
+import { Throttle, minutes } from '@nestjs/throttler';
 
 type AuthRequest = ExpressRequest & { user: { sub?: string; id?: string; role?: string } };
 
@@ -24,10 +24,9 @@ export class BookingsController {
   constructor(private readonly bookingsService: BookingsService) {}
 
   @Post()
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.CLIENT)
-  @Throttle({ default: { limit: 20, ttl: 60 } })
+  @Throttle({ user: { limit: 20, ttl: minutes(1) } })
   async createBooking(@Request() req: AuthRequest, @Body() createBookingDto: CreateBookingDto) {
     const clientId = (req.user.sub ?? req.user.id)!;
     return this.bookingsService.createBooking(clientId, createBookingDto);
@@ -52,10 +51,9 @@ export class BookingsController {
   }
 
   @Patch(':id/reschedule')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.CLIENT)
-  @Throttle({ default: { limit: 10, ttl: 60 } })
+  @Throttle({ user: { limit: 10, ttl: minutes(1) } })
   async rescheduleBooking(
     @Request() req: AuthRequest,
     @Param('id') id: string,
@@ -65,10 +63,9 @@ export class BookingsController {
   }
 
   @Patch(':id/cancel')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.CLIENT, UserRole.PROVIDER)
-  @Throttle({ default: { limit: 10, ttl: 60 } })
+  @Throttle({ user: { limit: 10, ttl: minutes(1) } })
   async cancelBooking(
     @Request() req: AuthRequest,
     @Param('id') id: string,
@@ -78,10 +75,9 @@ export class BookingsController {
   }
 
   @Patch(':id/accept')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
-  @Throttle({ default: { limit: 30, ttl: 60 } })
+  @Throttle({ user: { limit: 30, ttl: minutes(1) } })
   async acceptBooking(
     @Request() req: AuthRequest,
     @Param('id') id: string,
@@ -91,28 +87,25 @@ export class BookingsController {
   }
 
   @Patch(':id/decline')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
-  @Throttle({ default: { limit: 30, ttl: 60 } })
+  @Throttle({ user: { limit: 30, ttl: minutes(1) } })
   async declineBooking(@Request() req: AuthRequest, @Param('id') id: string) {
     return this.bookingsService.declineBooking(id, req.user);
   }
 
   @Patch(':id/start')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
-  @Throttle({ default: { limit: 30, ttl: 60 } })
+  @Throttle({ user: { limit: 30, ttl: minutes(1) } })
   async startBooking(@Request() req: AuthRequest, @Param('id') id: string) {
     return this.bookingsService.startBooking(id, req.user);
   }
 
   @Patch(':id/complete')
-  @SkipThrottle()
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
-  @Throttle({ default: { limit: 30, ttl: 60 } })
+  @Throttle({ user: { limit: 30, ttl: minutes(1) } })
   async completeBooking(@Request() req: AuthRequest, @Param('id') id: string) {
     return this.bookingsService.completeBooking(id, req.user);
   }

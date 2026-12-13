@@ -41,7 +41,7 @@ export class StaffMailController {
   constructor(private readonly staffMailService: StaffMailService) {}
 
   @Get('unsubscribe')
-  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @Throttle({ ip: { limit: 30, ttl: 60_000 } })
   @Header('Content-Type', 'text/html; charset=utf-8')
   async unsubscribeGet(): Promise<string> {
     return CONFIRM_PAGE;
@@ -49,7 +49,7 @@ export class StaffMailController {
 
   @Post('unsubscribe')
   @HttpCode(200)
-  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @Throttle({ ip: { limit: 30, ttl: 60_000 } })
   @Header('Content-Type', 'text/html; charset=utf-8')
   async unsubscribePost(@Query('token') token?: string): Promise<string> {
     await this.staffMailService.unsubscribe(token ?? '');
