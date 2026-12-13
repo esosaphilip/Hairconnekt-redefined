@@ -6,10 +6,10 @@ import { TEAM_OWNER_TRANSLATIONS } from './translations/teamOwner';
 import { TEAM_OWNER_BOOKINGS_TRANSLATIONS } from './translations/teamOwnerBookings';
 import { TEAM_CLIENT_TRANSLATIONS } from './translations/teamClient';
 
-// ─── Translation dictionary ───────────────────────────────────────────────────
+// ─── Base translation dictionary ──────────────────────────────────────────────
 // Add every user-facing string here. Key = constant identifier.
 // DE = German (default). EN = English.
-export const TRANSLATIONS = {
+export const BASE_TRANSLATIONS = {
   loading: { de: 'Lädt...', en: 'Loading...' },
   save: { de: 'Speichern', en: 'Save' },
   cancel: { de: 'Abbrechen', en: 'Cancel' },
@@ -894,23 +894,15 @@ export const TRANSLATIONS = {
   },
   providerRegisterStep3ServicesRequired: { de: 'Bitte wähle mindestens einen Service aus.', en: 'Please select at least one service.' },
 
-  // 1.0.7 Salon — team strings live in dedicated modules and are spread in here.
+} as const;
+
+// 1.0.7 Salon — the shipped dictionary: the base copy plus the dedicated team modules.
+export const TRANSLATIONS = {
+  ...BASE_TRANSLATIONS,
   ...TEAM_OWNER_TRANSLATIONS,
   ...TEAM_OWNER_BOOKINGS_TRANSLATIONS,
   ...TEAM_CLIENT_TRANSLATIONS,
 } as const;
-
-// The base dictionary with the 1.0.7 Salon team strings removed.
-const TEAM_TRANSLATION_KEYS = new Set<string>([
-  ...Object.keys(TEAM_OWNER_TRANSLATIONS),
-  ...Object.keys(TEAM_OWNER_BOOKINGS_TRANSLATIONS),
-  ...Object.keys(TEAM_CLIENT_TRANSLATIONS),
-]);
-
-export const BASE_TRANSLATIONS: Record<string, { de: string; en: string }> =
-  Object.fromEntries(
-    Object.entries(TRANSLATIONS).filter(([key]) => !TEAM_TRANSLATION_KEYS.has(key)),
-  );
 
 export type TranslationKey = keyof typeof TRANSLATIONS;
 export type Lang = 'de' | 'en';

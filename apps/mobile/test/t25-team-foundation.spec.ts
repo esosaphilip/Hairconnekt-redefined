@@ -1,4 +1,6 @@
 import { parseTeamError } from '../src/utils/teamErrors';
+import { mapHttpError } from '../src/utils/error-messages';
+import { loadSetupStatus } from '../src/utils/setupStatus';
 import {
   formatShortDate,
   formatAbsenceRange,
@@ -34,8 +36,6 @@ import type {
   StaffBookingSummary,
 } from '../src/types/team';
 import type { BookingResponseDto } from '@hairconnekt/types';
-import * as fs from 'fs';
-import * as path from 'path';
 
 jest.mock('../src/services/apiClient', () => {
   const actual = jest.requireActual('../src/services/apiClient');
@@ -198,14 +198,35 @@ describe('T25 parseTeamError — operator error codes (real backend bodies)', ()
     expect(result.message).toBe('Bitte wähle mindestens einen Service aus.');
   });
 
-  it('returns UNKNOWN for an unrelated Error that carries no backend body', () => {
+  it('returns UNKNOWN with the German fallback for an unrelated Error that carries no backend body', () => {
     const result = parseTeamError(new Error('boom'));
     expect(result.code).toBe('UNKNOWN');
+    expect(result.message).toBe(mapHttpError());
   });
 
-  it('returns NETWORK for the apiClient network failure (status 0, null body)', () => {
+  it('returns NETWORK with the German no-connection message for status 0', () => {
     const result = parseTeamError(new ApiError('Network request failed', 0, null));
     expect(result.code).toBe('NETWORK');
+    expect(result.message).toBe('Keine Internetverbindung. Bitte versuche es erneut.');
+  });
+
+  it('returns NETWORK with the German timeout message for status 408', () => {
+    const result = parseTeamError(new ApiError('Request timed out', 408, null));
+    expect(result.code).toBe('NETWORK');
+    expect(result.message).toBe('Zeitüberschreitung. Bitte versuche es erneut.');
+  });
+
+  it('returns UNKNOWN with a German server message for an unmapped ApiError status (500)', () => {
+    const result = parseTeamError(new ApiError('Internal Server Error', 500, null));
+    expect(result.code).toBe('UNKNOWN');
+    expect(result.message).toBe('Serverfehler. Bitte versuche es später erneut.');
+  });
+
+  it('never throws on a null-prototype object and falls back to the mapHttpError message', () => {
+    const hostile = Object.create(null);
+    const result = parseTeamError(hostile);
+    expect(result.code).toBe('UNKNOWN');
+    expect(result.message).toBe(mapHttpError());
   });
 });
 
@@ -344,7 +365,6 @@ describe('T25 emailStatusLabelKey', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 describe('T25 teamService request shape', () => {
   const lastJsonCall = () => apiJsonMock.mock.calls[apiJsonMock.mock.calls.length - 1];
-  const lastFetchCall = () => apiFetchMock.mock.calls[apiFetchMock.mock.calls.length - 1];
 
   it('listStaff → GET /providers/me/staff', async () => {
     await listStaff();
@@ -385,10 +405,25 @@ describe('T25 teamService request shape', () => {
     expect(JSON.parse(lastJsonCall()[1].body)).toEqual(input);
   });
 
-  it('deleteAbsence → DELETE /providers/me/staff/:id/absences/:blockId via apiFetch', async () => {
+  it('deleteAbsence → DELETE /providers/me/staff/:id/absences/:blockId via apiJson', async () => {
     await deleteAbsence('st-1', 'bl-1');
-    expect(lastFetchCall()[0]).toBe('/providers/me/staff/st-1/absences/bl-1');
-    expect(lastFetchCall()[1]).toEqual({ auth: true, method: 'DELETE' });
+    expect(lastJsonCall()[0]).toBe('/providers/me/staff/st-1/absences/bl-1');
+    expect(lastJsonCall()[1]).toEqual({ auth: true, method: 'DELETE' });
+  });
+
+  it('deleteAbsence rejects with ApiError when the backend answers 403', async () => {
+    apiJsonMock.mockRejectedValueOnce(new ApiError('Zugriff verweigert.', 403, null));
+    await expect(deleteAbsence('st-1', 'bl-1')).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('deleteAbsence rejects with ApiError when the backend answers 500', async () => {
+    apiJsonMock.mockRejectedValueOnce(new ApiError('Server error', 500, null));
+    await expect(deleteAbsence('st-1', 'bl-1')).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('deleteAbsence resolves on an empty 204 response', async () => {
+    apiJsonMock.mockResolvedValueOnce(undefined);
+    await expect(deleteAbsence('st-1', 'bl-1')).resolves.toBeUndefined();
   });
 
   it('getSetupStatus → GET /providers/me/setup-status', async () => {
@@ -620,6 +655,45 @@ const baseBooking: BookingResponseDto = {
   updatedAt: '2026-12-14T09:00:00.000Z',
 };
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 9b. createBooking unwraps the backend envelope (fix 1)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T25 createBooking unwraps the { message, booking } envelope (fix 1)', () => {
+  it('returns the nested booking, not the envelope', async () => {
+    const booking: ClientBooking = { ...baseBooking, staff: null };
+    apiJsonMock.mockResolvedValueOnce({ message: 'Booking created successfully', booking });
+    const result = await createBooking({
+      providerId: 'pr-1',
+      serviceIds: ['sv-1'],
+      scheduledDate: '2026-12-18',
+      scheduledTime: '10:00',
+      isMobile: false,
+    });
+    expect(result).toEqual(booking);
+    expect(result.id).toBe('bk-1');
+  });
+});
+
+describe('T25 booking mutation responses are bare, not enveloped (fix 1 sweep)', () => {
+  it('acceptBooking resolves with the bare booking the backend sends', async () => {
+    const booking: ProviderBooking = { ...baseBooking, staff: null, requestedStaffId: null };
+    apiJsonMock.mockResolvedValueOnce(booking);
+    await expect(acceptBooking('bk-1')).resolves.toEqual(booking);
+  });
+
+  it('reassignBookingStaff resolves with the bare booking the backend sends', async () => {
+    const booking: ProviderBooking = { ...baseBooking, staff: null, requestedStaffId: 'st-2' };
+    apiJsonMock.mockResolvedValueOnce(booking);
+    await expect(reassignBookingStaff('bk-1', 'st-2')).resolves.toEqual(booking);
+  });
+
+  it('bulkCompleteBookings resolves with the { results } object the backend sends', async () => {
+    const result: BulkCompleteResult = { results: [{ bookingId: 'bk-1', result: 'completed' }] };
+    apiJsonMock.mockResolvedValueOnce(result);
+    await expect(bulkCompleteBookings(['bk-1'])).resolves.toEqual(result);
+  });
+});
+
 describe('T25 booking staff fields quote booking-response.mapper.ts (fixes 2–3)', () => {
   it('BookingStaffRef matches the mapper allowlist', () => {
     const ref: BookingStaffRef = { id: 'st-1', displayName: 'Anna', avatarUrl: null };
@@ -677,16 +751,66 @@ describe('T25 booking staff fields quote booking-response.mapper.ts (fixes 2–3
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 10. useSetupStatus delegates to the team service (fix 5)
+// 10. loadSetupStatus — the hook's real loading logic (fix 6)
 // ─────────────────────────────────────────────────────────────────────────────
-describe('T25 useSetupStatus delegates to teamService.getSetupStatus (fix 5)', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/hooks/useSetupStatus.ts'), 'utf8');
-
-  it('imports getSetupStatus from the team service', () => {
-    expect(source).toContain("import { getSetupStatus } from '@/services/teamService'");
+describe('T25 loadSetupStatus (fix 6)', () => {
+  it('calls the fetch exactly once per load', async () => {
+    const fetchStatus = jest
+      .fn()
+      .mockResolvedValue({ featureEnabled: true, teamMode: true, bookable: true, missing: ['staff'] });
+    await loadSetupStatus(fetchStatus);
+    expect(fetchStatus).toHaveBeenCalledTimes(1);
   });
 
-  it('no longer calls apiJson directly for the setup-status route', () => {
-    expect(source).not.toContain("'/providers/me/setup-status'");
+  it('maps every field of a successful response', async () => {
+    const fetchStatus = jest.fn().mockResolvedValue({
+      featureEnabled: true,
+      teamMode: true,
+      bookable: true,
+      missing: ['staff', 'services'],
+    });
+    const result = await loadSetupStatus(fetchStatus);
+    expect(result.status).toEqual({
+      featureEnabled: true,
+      teamMode: true,
+      bookable: true,
+      missing: ['staff', 'services'],
+    });
+    expect(result.error).toBeNull();
+  });
+
+  it('coerces non-boolean flags and a non-array missing list', async () => {
+    const fetchStatus = jest.fn().mockResolvedValue({
+      featureEnabled: 1,
+      teamMode: 0,
+      bookable: 'yes',
+      missing: 'oops',
+    });
+    const result = await loadSetupStatus(fetchStatus);
+    expect(result.status).toEqual({
+      featureEnabled: true,
+      teamMode: false,
+      bookable: true,
+      missing: [],
+    });
+  });
+
+  it('fails closed to featureEnabled:false when the fetch rejects with an ApiError', async () => {
+    const fetchStatus = jest.fn().mockRejectedValue(new ApiError('Zugriff verweigert.', 403, null));
+    const result = await loadSetupStatus(fetchStatus);
+    expect(result.status).toEqual({
+      featureEnabled: false,
+      teamMode: false,
+      bookable: false,
+      missing: [],
+    });
+    expect(result.error).toBe('Zugriff verweigert.');
+  });
+
+  it('fails closed and maps a non-ApiError rejection through mapHttpError', async () => {
+    const fetchStatus = jest.fn().mockRejectedValue(new Error('boom'));
+    const result = await loadSetupStatus(fetchStatus);
+    expect(result.status.featureEnabled).toBe(false);
+    expect(result.error).toBe(mapHttpError());
   });
 });

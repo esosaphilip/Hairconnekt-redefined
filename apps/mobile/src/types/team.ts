@@ -199,6 +199,12 @@ export interface ClientBooking extends BookingResponseDto {
   staff: BookingStaffRef | null;
 }
 
+/** Response envelope of `POST /bookings` (`bookings.service.ts:1014-1017`). */
+export interface CreateBookingResponse {
+  message: string;
+  booking: ClientBooking;
+}
+
 /** One entry of the bulk-complete result (`bookings.service.ts:1906-1909`). */
 export type BulkCompleteItem =
   | { bookingId: string; result: 'completed' }

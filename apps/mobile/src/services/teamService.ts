@@ -1,11 +1,12 @@
 // apps/mobile/src/services/teamService.ts
 // Thin, typed wrappers around every team-mode endpoint. One function per route.
-import { apiFetch, apiJson } from './apiClient';
+import { apiJson } from './apiClient';
 import type {
   AcceptBookingInput,
   BulkCompleteResult,
   ClientBooking,
   CreateAbsenceInput,
+  CreateBookingResponse,
   CreateBookingInput,
   CreateStaffInput,
   GetSlotsOptions,
@@ -72,7 +73,8 @@ export async function createAbsence(
 }
 
 export async function deleteAbsence(staffId: string, blockId: string): Promise<void> {
-  await apiFetch(`/providers/me/staff/${staffId}/absences/${blockId}`, {
+  // apiJson throws ApiError on any non-OK response (apiFetch alone does not).
+  await apiJson(`/providers/me/staff/${staffId}/absences/${blockId}`, {
     auth: true,
     method: 'DELETE',
   });
@@ -152,10 +154,12 @@ export async function getSlots(
 // ─── Client: booking creation ─────────────────────────────────────────────────
 
 export async function createBooking(input: CreateBookingInput): Promise<ClientBooking> {
-  return apiJson<ClientBooking>('/bookings', {
+  // POST /bookings answers { message, booking }; callers want the booking itself.
+  const { booking } = await apiJson<CreateBookingResponse>('/bookings', {
     auth: true,
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify(input),
   });
+  return booking;
 }

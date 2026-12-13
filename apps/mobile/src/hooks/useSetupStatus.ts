@@ -2,16 +2,9 @@
 // Loads the team setup status for the signed-in provider and fails closed.
 import { useCallback, useState } from 'react';
 import { useFocusEffect } from 'expo-router';
-import { ApiError } from '@/services/apiClient';
 import { getSetupStatus } from '@/services/teamService';
+import { DISABLED_SETUP_STATUS, loadSetupStatus } from '@/utils/setupStatus';
 import type { SetupStatus } from '@/types/team';
-
-const DISABLED_STATUS: SetupStatus = {
-  featureEnabled: false,
-  teamMode: false,
-  bookable: false,
-  missing: [],
-};
 
 export interface UseSetupStatusResult extends SetupStatus {
   loading: boolean;
@@ -20,7 +13,7 @@ export interface UseSetupStatusResult extends SetupStatus {
 }
 
 export function useSetupStatus(): UseSetupStatusResult {
-  const [status, setStatus] = useState<SetupStatus>(DISABLED_STATUS);
+  const [status, setStatus] = useState<SetupStatus>(DISABLED_SETUP_STATUS);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState<number>(0);
@@ -35,24 +28,12 @@ export function useSetupStatus(): UseSetupStatusResult {
 
       const run = async () => {
         setLoading(true);
-        try {
-          const data = await getSetupStatus();
-          if (cancelled) return;
-          setStatus({
-            featureEnabled: Boolean(data.featureEnabled),
-            teamMode: Boolean(data.teamMode),
-            bookable: Boolean(data.bookable),
-            missing: Array.isArray(data.missing) ? data.missing : [],
-          });
-          setError(null);
-        } catch (err) {
-          if (cancelled) return;
-          // Signed-out or non-provider callers have no team setup: fail closed.
-          setStatus(DISABLED_STATUS);
-          setError(err instanceof ApiError ? err.message : 'Setup status unavailable');
-        } finally {
-          if (!cancelled) setLoading(false);
-        }
+        // Fail closed on any error; the loader never throws.
+        const next = await loadSetupStatus(getSetupStatus);
+        if (cancelled) return;
+        setStatus(next.status);
+        setError(next.error);
+        setLoading(false);
       };
 
       void run();

@@ -1,6 +1,7 @@
 // apps/mobile/src/utils/teamErrors.ts
 // Maps backend team-mode errors to a stable { code, message } shape the UI can branch on.
 import { ApiError } from '../services/apiClient';
+import { mapHttpError } from './error-messages';
 import type {
   SlotAlternative,
   StaffBookingSummary,
@@ -51,7 +52,8 @@ const bodyOf = (err: ApiError): Record<string, unknown> => {
 export function parseTeamError(err: unknown): TeamError {
   if (err instanceof ApiError) {
     if (err.status === 0 || err.status === 408) {
-      return { code: 'NETWORK', message: err.message };
+      // Never surface the raw (English) transport message; localize from the status.
+      return { code: 'NETWORK', message: mapHttpError(err.status) };
     }
 
     const body = bodyOf(err);
@@ -78,11 +80,9 @@ export function parseTeamError(err: unknown): TeamError {
       };
     }
 
-    return { code: 'UNKNOWN', message: err.message };
+    return { code: 'UNKNOWN', message: mapHttpError(err.status) };
   }
 
-  return {
-    code: 'UNKNOWN',
-    message: err instanceof Error ? err.message : String(err),
-  };
+  // Never call String(err): it throws for a null-prototype object. Localize instead.
+  return { code: 'UNKNOWN', message: mapHttpError() };
 }
