@@ -38,7 +38,7 @@ export class ProviderBookingsController {
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
   // HAI-16 §C.10: @nestjs/throttler v6 uses milliseconds — 30 requests per 60 s.
-  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @Throttle({ user: { limit: 30, ttl: 60_000 } })
   async bulkComplete(@Request() req: AuthRequest, @Body() dto: BulkCompleteBookingsDto) {
     return this.bookingsService.bulkCompleteBookings(req.user, dto);
   }
@@ -47,7 +47,7 @@ export class ProviderBookingsController {
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, RolesGuard, UserThrottlerGuard)
   @Roles(UserRole.PROVIDER)
   // HAI-16 §C.10: @nestjs/throttler v6 uses milliseconds — 30 requests per 60 s.
-  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @Throttle({ user: { limit: 30, ttl: 60_000 } })
   async reassignStaff(
     @Request() req: AuthRequest,
     @Param('id', ParseUUIDPipe) id: string,

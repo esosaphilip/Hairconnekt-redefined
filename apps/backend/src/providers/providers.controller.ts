@@ -256,7 +256,7 @@ export class ProvidersController {
   // ═══════════════════════════════════════════════════════
 
   @Get()
-  @Throttle({ default: { limit: 30, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 30, ttl: minutes(1) } })
   async findAll(
     @Query() query: Record<string, string>,
     @CurrentUser() user?: User,
@@ -270,7 +270,7 @@ export class ProvidersController {
   // ═══════════════════════════════════════════════════════
 
   @Get(':id')
-  @Throttle({ default: { limit: 60, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 60, ttl: minutes(1) } })
   async getPublicProfile(
     @Param('id', ParseUUIDPipe) providerId: string,
     @Query('lat') lat?: string,
@@ -280,7 +280,7 @@ export class ProvidersController {
   }
 
   @Get(':id/services')
-  @Throttle({ default: { limit: 60, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 60, ttl: minutes(1) } })
   async getPublicServices(@Param('id', ParseUUIDPipe) providerId: string) {
     return this.providersService.getPublicServices(providerId);
   }
@@ -288,7 +288,7 @@ export class ProvidersController {
 
 
   @Get(':id/reviews')
-  @Throttle({ default: { limit: 60, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 60, ttl: minutes(1) } })
   async getPublicReviews(
     @Param('id', ParseUUIDPipe) providerId: string,
     @Query('page') pageStr?: string,
@@ -312,7 +312,7 @@ export class ProvidersController {
   }
 
   @Get(':id/slots')
-  @Throttle({ default: { limit: 60, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 60, ttl: minutes(1) } })
   async getSlots(
     @Param('id', ParseUUIDPipe) id: string,
     @Query('date') date: string,

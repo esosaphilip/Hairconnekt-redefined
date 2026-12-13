@@ -55,7 +55,7 @@ export class ChatController {
 
   @Post('conversations')
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
-  @Throttle({ default: { limit: 30, ttl: hours(1) } })
+  @Throttle({ user: { limit: 30, ttl: hours(1) } })
   @HttpCode(HttpStatus.CREATED)
   async createConversation(@CurrentUser() user: User, @Body() dto: CreateConversationDto) {
     return this.chatService.createOrGetConversation(user.id, dto.recipientId);
@@ -63,7 +63,7 @@ export class ChatController {
 
   @Post('conversations/:id/messages')
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
-  @Throttle({ default: { limit: 60, ttl: minutes(1) } })
+  @Throttle({ user: { limit: 60, ttl: minutes(1) } })
   @HttpCode(HttpStatus.CREATED)
   async sendMessage(@CurrentUser() user: User, @Param('id') id: string, @Body() dto: SendMessageDto) {
     return this.chatService.sendMessage(user.id, id, dto.content);
@@ -71,7 +71,7 @@ export class ChatController {
 
   @Post('conversations/:id/messages/media')
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
-  @Throttle({ default: { limit: 30, ttl: minutes(1) } })
+  @Throttle({ user: { limit: 30, ttl: minutes(1) } })
   @UseInterceptors(
     FileInterceptor('chatMedia', {
       storage: memoryStorage(),

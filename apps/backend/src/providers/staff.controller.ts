@@ -102,7 +102,7 @@ export class StaffController {
    * shadow the `me/*` routes above (same routing architecture KI as ProvidersController).
    */
   @Get(':id/staff')
-  @Throttle({ default: { limit: 60, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 60, ttl: minutes(1) } })
   async listPublicStaff(
     @Param('id', ParseUUIDPipe) providerId: string,
     @Query('serviceIds') serviceIds?: string,

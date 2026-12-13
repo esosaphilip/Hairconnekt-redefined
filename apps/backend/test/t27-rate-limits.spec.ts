@@ -300,6 +300,37 @@ describe('T27: BUG-107 — real rate limits on login, OTP, password reset and al
       }),
       60000,
     );
+
+    it(
+      'POST /auth/admin-login — 20 per 15 minutes per IP',
+      runTest(async () => {
+        const csrf = await http().get('/api/v1/auth/admin-csrf');
+        const setCookie = (csrf.headers['set-cookie'] ?? []) as unknown as string[];
+        const csrfCookie = setCookie.find((value) => value.startsWith('hc_admin_csrf='));
+        expect(csrfCookie).toBeDefined();
+        const csrfToken = csrf.body.csrfToken as string;
+        expect(typeof csrfToken).toBe('string');
+
+        // Same IP, a fresh identifier each time: the per-identifier policy stays
+        // at 1, so only the IP policy can reach 20 and answer on the 21st call.
+        const ip = freshIp();
+        await expectLimit(
+          20,
+          (attempt) =>
+            http()
+              .post('/api/v1/auth/admin-login')
+              .set('Cookie', csrfCookie!.split(';')[0])
+              .set('x-csrf-token', csrfToken)
+              .set('X-Forwarded-For', ip)
+              .send({
+                identifier: `rate-limit-admin-${attempt}@example.test`,
+                password: 'WrongPassword123!',
+              }),
+          IP_MESSAGE,
+        );
+      }),
+      60000,
+    );
   });
 
   // ── user-keyed routes ───────────────────────────────────────────────────
@@ -452,21 +483,22 @@ describe('T27: BUG-107 — real rate limits on login, OTP, password reset and al
     );
 
     it(
-      'a second user is not blocked by the first user’s count',
+      'a second user on the same IP is not blocked by the first user’s count',
       runTest(async () => {
         const userA = await createTestClient(ctx.dataSource);
         const userB = await createTestClient(ctx.dataSource);
-        // A different IP per A request keeps A's IP bucket at 1 each; only the
-        // per-user key makes A hit its own limit. Remember A's first IP.
+        // Both users share one IP (the CodeRabbit case): A uses up its own
+        // per-user limit and B must still be served — the IP must not be the key
+        // that the user limit is applied to.
         const sharedIp = freshIp();
 
         await expectLimit(
           20,
-          (attempt) =>
+          () =>
             http()
               .post('/api/v1/bookings')
               .set('Authorization', `Bearer ${userA.token}`)
-              .set('X-Forwarded-For', attempt === 1 ? sharedIp : freshIp())
+              .set('X-Forwarded-For', sharedIp)
               .send({}),
           USER_MESSAGE,
         );
@@ -478,6 +510,34 @@ describe('T27: BUG-107 — real rate limits on login, OTP, password reset and al
           .send({});
 
         expect(forUserB.status).not.toBe(429);
+      }),
+      60000,
+    );
+
+    it(
+      'anonymous DELETE /users/me (401) does not block an authenticated user on the same IP',
+      runTest(async () => {
+        // `DELETE /users/me` is limited per user with 5 per hour. Anonymous calls
+        // are rejected by the auth guard before the per-user counter, so they must
+        // not consume a real user's allowance — 5 anonymous 401s from IP X used to
+        // block the next real user on that IP for an hour.
+        const sharedIp = freshIp();
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const anonymous = await http()
+            .delete('/api/v1/users/me')
+            .set('X-Forwarded-For', sharedIp)
+            .send({});
+          expect(anonymous.status).toBe(401);
+        }
+
+        const { token } = await createTestClient(ctx.dataSource);
+        const asUser = await http()
+          .delete('/api/v1/users/me')
+          .set('Authorization', `Bearer ${token}`)
+          .set('X-Forwarded-For', sharedIp)
+          .send({});
+
+        expect(asUser.status).not.toBe(429);
       }),
       60000,
     );
@@ -636,23 +696,33 @@ describe('T27: BUG-107 — real rate limits on login, OTP, password reset and al
   // ── source hygiene ─────────────────────────────────────────────────────
 
   describe('source hygiene', () => {
-    it('no @SkipThrottle remains in apps/backend/src', () => {
-      const srcDir = path.join(__dirname, '..', 'src');
-      const collect = (dir: string): string[] => {
-        const out: string[] = [];
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            out.push(...collect(full));
-          } else if (entry.isFile() && full.endsWith('.ts')) {
-            out.push(full);
-          }
+    const srcDir = path.join(__dirname, '..', 'src');
+    const collectSources = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...collectSources(full));
+        } else if (entry.isFile() && full.endsWith('.ts')) {
+          out.push(full);
         }
-        return out;
-      };
+      }
+      return out;
+    };
 
-      const offenders = collect(srcDir).filter((file) =>
+    it('no @SkipThrottle remains in apps/backend/src', () => {
+      const offenders = collectSources(srcDir).filter((file) =>
         fs.readFileSync(file, 'utf8').includes('SkipThrottle'),
+      );
+
+      expect(offenders).toEqual([]);
+    });
+
+    it('no @Throttle uses a `default` key (only the named ip/user/admin throttlers exist)', () => {
+      // With named throttlers a `default:` entry is silently ignored, so a route
+      // that kept one would lose its limit without any test noticing.
+      const offenders = collectSources(srcDir).filter((file) =>
+        /@Throttle\([^)]*\bdefault\s*:/.test(fs.readFileSync(file, 'utf8')),
       );
 
       expect(offenders).toEqual([]);

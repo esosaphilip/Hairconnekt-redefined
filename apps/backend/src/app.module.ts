@@ -3,6 +3,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule, minutes } from '@nestjs/throttler';
+import { FixedWindowThrottlerStorage } from './common/throttle/fixed-window-throttler.storage';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthModule } from './auth/auth.module';
 import { IpThrottlerGuard } from './auth/guards/ip-throttler.guard';
@@ -28,9 +29,22 @@ import { getDatabaseSslConfig } from './common/database/database-ssl';
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     ScheduleModule.forRoot(),
-    // BUG-107: one global IP safety net (300 requests per minute per IP).
-    // Route-level `@Throttle(...)` still overrides this for its own route.
-    ThrottlerModule.forRoot([{ ttl: minutes(1), limit: 300 }]),
+    // BUG-107 / HAI-22: three named throttlers instead of one anonymous
+    // (`default`) bucket, so route-level `@Throttle({ ip | user | admin })`
+    // never collides with the global IP safety net.
+    //   - ip:    300 requests / minute per IP (global safety net, every route)
+    //   - user:   60 requests / minute per user (authenticated routes)
+    //   - admin:   5 requests / 15 minutes per admin identifier (admin login)
+    // The storage is ours: the library's in-memory storage leaks keys and, after
+    // any block ends, stops expiring every other key (see the storage file).
+    ThrottlerModule.forRoot({
+      throttlers: [
+        { name: 'ip', ttl: minutes(1), limit: 300 },
+        { name: 'user', ttl: minutes(1), limit: 60 },
+        { name: 'admin', ttl: minutes(15), limit: 5 },
+      ],
+      storage: new FixedWindowThrottlerStorage(),
+    }),
     TypeOrmModule.forRoot({
       type: 'postgres',
       url: process.env.DATABASE_URL,

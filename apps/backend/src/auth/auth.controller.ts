@@ -44,7 +44,7 @@ export class AuthController {
    * No refresh token is issued. Full auth requires email verification → /auth/login.
    */
   @Post('register')
-  @Throttle({ default: { limit: 20, ttl: hours(1) } })
+  @Throttle({ ip: { limit: 20, ttl: hours(1) } })
   @HttpCode(HttpStatus.CREATED)
   register(
     @Body() dto: RegisterDto,
@@ -67,7 +67,7 @@ export class AuthController {
    * Returns: AuthResponseDto
    */
   @Post('login')
-  @Throttle({ default: { limit: 20, ttl: minutes(15) } })
+  @Throttle({ ip: { limit: 20, ttl: minutes(15) } })
   @HttpCode(HttpStatus.OK)
   login(@Body() dto: LoginDto): Promise<AuthResponseDto> {
     return this.authService.login(dto);
@@ -79,7 +79,10 @@ export class AuthController {
    */
   @Post('admin-login')
   @UseGuards(AdminLoginThrottlerGuard)
-  @Throttle({ default: { limit: 5, ttl: minutes(15) } })
+  @Throttle({
+    ip: { limit: 20, ttl: minutes(15) },
+    admin: { limit: 5, ttl: minutes(15) },
+  })
   @HttpCode(HttpStatus.OK)
   async adminLogin(
     @Body() dto: LoginDto,
@@ -141,7 +144,7 @@ export class AuthController {
    * Returns: AuthResponseDto
    */
   @Post('google')
-  @Throttle({ default: { limit: 20, ttl: minutes(15) } })
+  @Throttle({ ip: { limit: 20, ttl: minutes(15) } })
   @HttpCode(HttpStatus.OK)
   googleAuth(@Body() dto: GoogleAuthDto): Promise<AuthResponseDto> {
     throw new HttpException(
@@ -156,7 +159,7 @@ export class AuthController {
    * Returns: AuthResponseDto
    */
   @Post('refresh')
-  @Throttle({ default: { limit: 120, ttl: hours(1) } })
+  @Throttle({ ip: { limit: 120, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
   refresh(@Body() dto: RefreshTokenDto): Promise<AuthResponseDto> {
     return this.authService.refresh(dto);
@@ -217,7 +220,7 @@ export class AuthController {
    * Sends OTP code to user's email. Returns generic message (no enumeration).
    */
   @Post('forgot-password')
-  @Throttle({ default: { limit: 5, ttl: hours(1) } })
+  @Throttle({ ip: { limit: 5, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
   forgotPassword(@Body() dto: ForgotPasswordDto): Promise<{ message: string }> {
     return this.authService.forgotPassword(dto);
@@ -228,7 +231,7 @@ export class AuthController {
    * Validates the 6-digit OTP. Must be called before reset-password.
    */
   @Post('verify-otp')
-  @Throttle({ default: { limit: 10, ttl: hours(1) } })
+  @Throttle({ ip: { limit: 10, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
   verifyOtp(@Body() dto: VerifyOtpDto): Promise<{ resetToken: string }> {
     return this.authService.verifyOtp(dto);
@@ -240,14 +243,14 @@ export class AuthController {
    * Returns: AuthResponseDto (auto-login after reset)
    */
   @Post('reset-password')
-  @Throttle({ default: { limit: 5, ttl: hours(1) } })
+  @Throttle({ ip: { limit: 5, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
   resetPassword(@Body() dto: ResetPasswordDto): Promise<{ message: string }> {
     return this.authService.resetPassword(dto);
   }
 
   @Post('verify-email')
-  @Throttle({ default: { limit: 20, ttl: minutes(10) } })
+  @Throttle({ ip: { limit: 20, ttl: minutes(10) } })
   @HttpCode(HttpStatus.OK)
   verifyEmail(
     @Body() dto: VerifyEmailDto,
@@ -256,7 +259,7 @@ export class AuthController {
   }
 
   @Post('resend-verification')
-  @Throttle({ default: { limit: 10, ttl: hours(1) } })
+  @Throttle({ ip: { limit: 10, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
   resendVerification(@Body() dto: ResendVerificationDto): Promise<{ success: boolean; alreadyVerified?: boolean; devVerificationCode?: string }> {
     return this.authService.resendEmailVerification(dto.email);

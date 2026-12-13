@@ -55,7 +55,7 @@ export class UsersController {
 
   @Delete('me')
   @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
-  @Throttle({ default: { limit: 5, ttl: hours(1) } })
+  @Throttle({ user: { limit: 5, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
   async deleteAccount(
     @CurrentUser() user: User,

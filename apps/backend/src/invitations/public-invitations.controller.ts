@@ -21,7 +21,7 @@ export class PublicInvitationsController {
   ) {}
 
   @Get(':token/verify')
-  @Throttle({ default: { limit: 30, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 30, ttl: minutes(1) } })
   async verify(
     @Param('token') token: string,
   ): Promise<{ email: string; role: UserRole }> {
@@ -29,7 +29,7 @@ export class PublicInvitationsController {
   }
 
   @Post(':token/accept')
-  @Throttle({ default: { limit: 30, ttl: minutes(1) } })
+  @Throttle({ ip: { limit: 30, ttl: minutes(1) } })
   @HttpCode(201)
   async accept(
     @Param('token') token: string,
