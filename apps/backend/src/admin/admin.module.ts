@@ -12,6 +12,7 @@ import { PopularStyle } from '../entities/popular-style.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { AuditModule } from '../audit/audit.module';
+import { ProvidersModule } from '../providers/providers.module';
 
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { AuditModule } from '../audit/audit.module';
     ]),
     NotificationsModule,
     AuditModule,
+    ProvidersModule,
   ],
   controllers: [
     AdminCategoriesController,

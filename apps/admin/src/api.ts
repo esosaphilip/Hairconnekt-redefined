@@ -201,6 +201,16 @@ export type AdminUsersBulkDeleteResponse = {
   alreadyDeleted: number;
 };
 
+export type AdminTeamMember = {
+  id: string;
+  displayName: string;
+  isOwner: boolean;
+  isBookable: boolean;
+  servicesCount: number;
+  emailStatus: 'none' | 'active' | 'off';
+  upcomingBookingCount: number;
+};
+
 export type AdminProvider = {
   id: string;
   status: ProviderStatus;
@@ -215,6 +225,9 @@ export type AdminProvider = {
   identityVerificationMethod?: 'video_call' | 'id_upload' | null;
   ageConfirmedAt?: string | null;
   user?: AdminUserSummary | null;
+  /** Read-only team view (HAI-23); present on the provider detail response only. */
+  teamMode?: boolean;
+  team?: AdminTeamMember[];
 };
 
 export type AdminSessionResponse = {
