@@ -6,16 +6,14 @@ import {
   HttpCode,
   Param,
   Post,
-  UseGuards,
 } from '@nestjs/common';
+import { Throttle, minutes } from '@nestjs/throttler';
 import { UserRole } from '../entities/user.entity';
 import { InvitationsService } from './invitations.service';
 import { AcceptInvitationDto } from './dto/create-invitation.dto';
 import { AuditService } from '../audit/audit.service';
-import { IpThrottlerGuard } from '../auth/guards/ip-throttler.guard';
 
 @Controller('invitations')
-@UseGuards(IpThrottlerGuard)
 export class PublicInvitationsController {
   constructor(
     private readonly invitationsService: InvitationsService,
@@ -23,6 +21,7 @@ export class PublicInvitationsController {
   ) {}
 
   @Get(':token/verify')
+  @Throttle({ default: { limit: 30, ttl: minutes(1) } })
   async verify(
     @Param('token') token: string,
   ): Promise<{ email: string; role: UserRole }> {
@@ -30,6 +29,7 @@ export class PublicInvitationsController {
   }
 
   @Post(':token/accept')
+  @Throttle({ default: { limit: 30, ttl: minutes(1) } })
   @HttpCode(201)
   async accept(
     @Param('token') token: string,

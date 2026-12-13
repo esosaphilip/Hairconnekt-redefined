@@ -47,6 +47,20 @@ export interface TestAppContext {
 
 let cachedContext: TestAppContext | null = null;
 
+/**
+ * HAI-21: the app-wide throttler counts requests per client IP (and per route).
+ * Every supertest request therefore gets its own `X-Forwarded-For` by default, so
+ * unrelated tests never share one counter. `trust proxy` is 1, so `req.ip` follows
+ * that header. A test that needs a fixed IP simply sets the header itself and the
+ * default is left untouched.
+ */
+let testClientIpSeq = 0;
+export function nextDefaultClientIp(): string {
+  testClientIpSeq += 1;
+  const n = testClientIpSeq;
+  return `198.18.${Math.floor(n / 256) % 256}.${n % 256}`;
+}
+
 export async function isDatabaseAvailable(): Promise<boolean> {
   const isCI = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true';
   const { Client } = require('pg');
@@ -112,6 +126,14 @@ export async function createTestApp(): Promise<TestAppContext> {
   // Replicate main.ts configuration EXACTLY (copy, not a refactor, per Audit Q3)
   app.getHttpAdapter().getInstance().set('trust proxy', 1);
 
+  // HAI-21: give every request its own IP unless the test sets `X-Forwarded-For` itself.
+  app.use((req: express.Request, _res: express.Response, next: express.NextFunction) => {
+    if (!req.headers['x-forwarded-for']) {
+      req.headers['x-forwarded-for'] = nextDefaultClientIp();
+    }
+    next();
+  });
+
   app.use(helmet());
   const cookieMiddleware = typeof cookieParser === 'function' ? cookieParser : (cookieParser as any).default;
   app.use(cookieMiddleware());
@@ -162,6 +184,33 @@ export async function createTestApp(): Promise<TestAppContext> {
   }
 
   await app.init();
+
+  // HAI-21: bind one stable listener for the whole suite.
+  //
+  // When supertest is handed a server that is not listening yet, its `Test`
+  // binds and closes an ephemeral port for EVERY single request
+  // (`node_modules/supertest/lib/test.js`: `serverAddress()` calls
+  // `app.listen(0)`, `end()` runs `server.close()` then
+  // `serverStates.delete(server)`). t27 issues >1000 requests per run, i.e.
+  // >1000 bind/close cycles. On a machine with many other local listeners that
+  // churn occasionally let a request be answered by a foreign local socket
+  // instead of this app — the reply carried none of helmet's headers and no
+  // `X-RateLimit-*` header, and its body was not produced by any code in this
+  // repo or its dependency tree.
+  //
+  // Listening once here makes supertest reuse this address: `app.address()` is
+  // already set, so it never calls `listen(0)` and never owns the server, and
+  // therefore never closes it. `app.close()` still shuts it down.
+  const httpServer = app.getHttpServer();
+  if (!httpServer.address()) {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(0, () => {
+        httpServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+  }
 
   const dataSource = app.get(DataSource);
 

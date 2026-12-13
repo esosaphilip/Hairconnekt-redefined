@@ -12,7 +12,7 @@ import {
   HttpStatus,
   ParseUUIDPipe,
 } from '@nestjs/common';
-import { Throttle } from '@nestjs/throttler';
+import { Throttle, minutes } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { EmailVerifiedGuard } from '../auth/guards/email-verified.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -102,7 +102,7 @@ export class StaffController {
    * shadow the `me/*` routes above (same routing architecture KI as ProvidersController).
    */
   @Get(':id/staff')
-  @Throttle({ default: { limit: 60, ttl: 60 } })
+  @Throttle({ default: { limit: 60, ttl: minutes(1) } })
   async listPublicStaff(
     @Param('id', ParseUUIDPipe) providerId: string,
     @Query('serviceIds') serviceIds?: string,

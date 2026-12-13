@@ -2,9 +2,10 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule, minutes } from '@nestjs/throttler';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthModule } from './auth/auth.module';
+import { IpThrottlerGuard } from './auth/guards/ip-throttler.guard';
 import { InvitationsModule } from './invitations/invitations.module';
 import { BookingsModule } from './bookings/bookings.module';
 import { ReviewsModule } from './reviews/reviews.module';
@@ -27,7 +28,9 @@ import { getDatabaseSslConfig } from './common/database/database-ssl';
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     ScheduleModule.forRoot(),
-    ThrottlerModule.forRoot([{ ttl: 60, limit: 120 }]),
+    // BUG-107: one global IP safety net (300 requests per minute per IP).
+    // Route-level `@Throttle(...)` still overrides this for its own route.
+    ThrottlerModule.forRoot([{ ttl: minutes(1), limit: 300 }]),
     TypeOrmModule.forRoot({
       type: 'postgres',
       url: process.env.DATABASE_URL,
@@ -65,6 +68,7 @@ import { getDatabaseSslConfig } from './common/database/database-ssl';
     HealthModule,
     AppRedirectModule,
   ],
-  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
+  // BUG-107: the global guard is IP-keyed and answers in German on 429.
+  providers: [{ provide: APP_GUARD, useClass: IpThrottlerGuard }],
 })
 export class AppModule {}

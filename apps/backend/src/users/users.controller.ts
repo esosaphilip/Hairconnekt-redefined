@@ -5,8 +5,10 @@ import {
 } from '@nestjs/common';
 import { type Request as ExpressRequest } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle, hours } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { EmailVerifiedGuard } from '../auth/guards/email-verified.guard';
+import { UserThrottlerGuard } from '../auth/guards/user-throttler.guard';
 import { AllowOnboarding } from '../auth/decorators/allow-onboarding.decorator';
 import { UsersService } from './users.service';
 import { memoryStorage } from 'multer';
@@ -52,7 +54,8 @@ export class UsersController {
   }
 
   @Delete('me')
-  @UseGuards(JwtAuthGuard, EmailVerifiedGuard)
+  @UseGuards(JwtAuthGuard, EmailVerifiedGuard, UserThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
   async deleteAccount(
     @CurrentUser() user: User,
