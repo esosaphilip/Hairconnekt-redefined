@@ -2,6 +2,7 @@
 // Thin async loaders shared by the M1 owner team screens (no business logic).
 import { apiJson } from '@/services/apiClient';
 import type { StaffScheduleDay } from '@/types/team';
+import { toHhMm } from './teamOwner';
 
 export interface ProviderServiceLite {
   id: string;
@@ -24,15 +25,22 @@ export async function loadProviderServices(): Promise<ProviderServiceLite[]> {
 export async function loadSalonSchedule(): Promise<StaffScheduleDay[]> {
   const res = await apiJson<any>('/providers/me/availability', { auth: true });
   const schedule = res?.schedule ?? res?.data?.schedule ?? [];
-  return (Array.isArray(schedule) ? schedule : []) as StaffScheduleDay[];
+  if (!Array.isArray(schedule)) return [];
+  // Postgres `time` comes back as "HH:MM:SS"; normalise to "HH:MM" for the UI.
+  return schedule.map((row: any) => ({
+    dayOfWeek: Number(row?.dayOfWeek),
+    isOpen: Boolean(row?.isOpen),
+    openTime: toHhMm(row?.openTime),
+    closeTime: toHhMm(row?.closeTime),
+  }));
 }
 
 /** Owner's first name, used to prefill "Mich selbst hinzufügen". */
 export async function loadOwnerFirstName(): Promise<string> {
   try {
-    const res = await apiJson<any>('/providers/me', { auth: true });
-    const provider = res?.data ?? res;
-    return String(provider?.firstName ?? '').trim();
+    const res = await apiJson<any>('/users/me', { auth: true });
+    const user = res?.data ?? res;
+    return String(user?.firstName ?? '').trim();
   } catch {
     return '';
   }

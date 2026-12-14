@@ -95,6 +95,7 @@ export default function OwnerTeamEditScreen() {
   }>({ visible: false, dayOfWeek: -1, field: 'openTime' });
 
   const [removeVisible, setRemoveVisible] = useState(false);
+  const [removeConfirmVisible, setRemoveConfirmVisible] = useState(false);
   const [removeBookings, setRemoveBookings] = useState<StaffBookingSummary[]>([]);
   const [removing, setRemoving] = useState(false);
 
@@ -262,7 +263,12 @@ export default function OwnerTeamEditScreen() {
     });
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
-    if (!hoursWithinSalon) return;
+    if (!hoursWithinSalon) {
+      // Never fail silently: tell the owner why saving is blocked.
+      setErrorMessage(t('teamHoursError'));
+      setErrorVisible(true);
+      return;
+    }
 
     try {
       setSubmitting(true);
@@ -279,8 +285,15 @@ export default function OwnerTeamEditScreen() {
     }
   };
 
-  const handleRemove = async () => {
+  // Screen 7: one tap only opens the confirm dialog; the delete runs on confirm.
+  const handleRemove = () => {
     if (!member) return;
+    setRemoveConfirmVisible(true);
+  };
+
+  const confirmRemove = async () => {
+    if (!member) return;
+    setRemoveConfirmVisible(false);
     try {
       setRemoving(true);
       setErrorVisible(false);
@@ -597,7 +610,38 @@ export default function OwnerTeamEditScreen() {
         onCancel={() => setPickerState((prev) => ({ ...prev, visible: false }))}
       />
 
-      {/* Screen 7: remove dialog (bookings kept; no reassign buttons in M1) */}
+      {/* Screen 7 (step 1): confirm before anything is deleted */}
+      <Modal
+        visible={removeConfirmVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRemoveConfirmVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard} accessibilityRole="none">
+            <Text style={styles.modalTitle}>
+              {fillTemplate(t('teamRemoveTitle'), { name: member?.displayName ?? '' })}
+            </Text>
+            <Text style={styles.modalBody}>
+              {fillTemplate(t('teamRemoveConfirmBody'), { name: member?.displayName ?? '' })}
+            </Text>
+            <PrimaryButton
+              label={t('remove')}
+              onPress={confirmRemove}
+              loading={removing}
+            />
+            <TouchableOpacity
+              style={styles.modalCancel}
+              onPress={() => setRemoveConfirmVisible(false)}
+              accessibilityRole="button"
+            >
+              <Text style={styles.modalCancelText}>{t('teamRemoveCancel')}</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Screen 7 (step 2): bookings list shown only when removal is blocked */}
       <Modal
         visible={removeVisible}
         transparent
@@ -647,7 +691,7 @@ export default function OwnerTeamEditScreen() {
           label={t('teamSaveEdit')}
           onPress={handleSave}
           loading={submitting}
-          disabled={submitting || hasErrors || !hoursWithinSalon}
+          disabled={submitting || hasErrors}
         />
       </View>
     </SafeAreaView>

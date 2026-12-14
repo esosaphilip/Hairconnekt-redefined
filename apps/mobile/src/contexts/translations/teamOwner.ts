@@ -138,10 +138,6 @@ export const TEAM_OWNER_TRANSLATIONS = {
     de: 'Möchtest du {name} wirklich entfernen?',
     en: 'Do you really want to remove {name}?',
   },
-  teamRemoveCancelBookings: {
-    de: 'Termine stornieren und entfernen',
-    en: 'Cancel appointments and remove',
-  },
   teamRemoveCancel: { de: 'Abbrechen', en: 'Cancel' },
   teamRemoveNote: {
     de: 'Kund:innen werden bei einer Stornierung benachrichtigt. Vergangene Termine und Bewertungen bleiben erhalten.',

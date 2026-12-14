@@ -14,6 +14,7 @@ import {
   weeklyHoursSummary,
   fillTemplate,
   initialsOf,
+  toHhMm,
 } from '../src/utils/teamOwner';
 import type {
   EmailStatus,
@@ -206,6 +207,55 @@ describe('T26 isScheduleWithinSalonHours', () => {
   it('ignores closed staff days entirely', () => {
     const staff: StaffScheduleDayInput[] = [{ dayOfWeek: 1, isOpen: false }];
     expect(isScheduleWithinSalonHours(staff, salon)).toBe(true);
+  });
+
+  it('accepts Postgres HH:MM:SS salon times against HH:MM staff times (real API shape)', () => {
+    const salonWithSeconds: StaffScheduleDay[] = [
+      { dayOfWeek: 1, isOpen: true, openTime: '10:00:00', closeTime: '18:00:00' },
+    ];
+    const staff: StaffScheduleDayInput[] = [
+      { dayOfWeek: 1, isOpen: true, openTime: '10:00', closeTime: '18:00' },
+    ];
+    expect(isScheduleWithinSalonHours(staff, salonWithSeconds)).toBe(true);
+  });
+
+  it('accepts HH:MM:SS staff times inside HH:MM:SS salon times', () => {
+    const salonWithSeconds: StaffScheduleDay[] = [
+      { dayOfWeek: 1, isOpen: true, openTime: '10:00:00', closeTime: '18:00:00' },
+    ];
+    const staff: StaffScheduleDayInput[] = [
+      { dayOfWeek: 1, isOpen: true, openTime: '10:00:00', closeTime: '18:00:00' },
+    ];
+    expect(isScheduleWithinSalonHours(staff, salonWithSeconds)).toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4b. Postgres `time` columns come back as "HH:MM:SS" — normalise to "HH:MM"
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('T26 toHhMm (Postgres time normaliser)', () => {
+  it('strips the seconds from a Postgres time', () => {
+    expect(toHhMm('10:00:00')).toBe('10:00');
+    expect(toHhMm('18:00:00')).toBe('18:00');
+    expect(toHhMm('09:30:00')).toBe('09:30');
+  });
+
+  it('leaves an already-normalised HH:MM unchanged', () => {
+    expect(toHhMm('10:00')).toBe('10:00');
+  });
+
+  it('zero-pads a single-digit hour', () => {
+    expect(toHhMm('9:05')).toBe('09:05');
+    expect(toHhMm('9:05:00')).toBe('09:05');
+  });
+
+  it('returns null for empty or unparseable values', () => {
+    expect(toHhMm(null)).toBeNull();
+    expect(toHhMm(undefined)).toBeNull();
+    expect(toHhMm('')).toBeNull();
+    expect(toHhMm('  ')).toBeNull();
+    expect(toHhMm('nonsense')).toBeNull();
   });
 });
 

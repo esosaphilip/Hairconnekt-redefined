@@ -1,6 +1,7 @@
 // apps/mobile/src/app/(provider)/team/absence.tsx
-// 1.0.7 M1 — Owner team. Screen 8: add an absence (full days) for one person or
-// the whole salon; conflicts are surfaced and existing absences can be removed.
+// 1.0.7 M1 — Owner team. Screen 8: add an absence (full days) for one team member;
+// a whole-salon closure opens the provider-wide block screen instead. Conflicts are
+// surfaced and existing absences can be removed.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View,
@@ -26,7 +27,6 @@ import { todayIso } from '@/utils/teamOwnerData';
 import type { AbsenceReason, Staff, StaffBookingSummary } from '@/types/team';
 
 const REASONS: AbsenceReason[] = ['Urlaub', 'Krank', 'Sonstiges'];
-const WHOLE_SALON = '__salon__';
 
 const toIso = (date: Date): string =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
@@ -48,7 +48,7 @@ export default function OwnerTeamAbsenceScreen() {
   const locale = lang === 'en' ? 'en-US' : 'de-DE';
 
   const [staff, setStaff] = useState<Staff[]>([]);
-  const [who, setWho] = useState<string>(staffId || WHOLE_SALON);
+  const [who, setWho] = useState<string>(staffId || '');
   const [startDate, setStartDate] = useState<Date>(parseIsoToDate(todayIso()));
   const [endDate, setEndDate] = useState<Date>(parseIsoToDate(todayIso()));
   const [reason, setReason] = useState<AbsenceReason>('Urlaub');
@@ -86,14 +86,14 @@ export default function OwnerTeamAbsenceScreen() {
   }, [load]);
 
   const selectedStaff = useMemo(
-    () => (who === WHOLE_SALON ? null : staff.find((s) => s.id === who) ?? null),
+    () => staff.find((s) => s.id === who) ?? null,
     [who, staff],
   );
 
-  const note = useMemo(() => {
-    if (who === WHOLE_SALON) return t('teamAbsenceNoteSalon');
-    return fillTemplate(t('teamAbsenceNoteStaff'), { name: selectedStaff?.displayName ?? '' });
-  }, [who, selectedStaff, t]);
+  const note = useMemo(
+    () => fillTemplate(t('teamAbsenceNoteStaff'), { name: selectedStaff?.displayName ?? '' }),
+    [selectedStaff, t],
+  );
 
   const conflictSummary = useMemo(() => {
     if (!conflictsSeen) return '';
@@ -127,10 +127,8 @@ export default function OwnerTeamAbsenceScreen() {
       setConflicts([]);
       setConflictsSeen(false);
       const input = { startDate: startIso, endDate: endIso, reason };
-      const targets = who === WHOLE_SALON ? staff.map((s) => s.id) : [who];
-      const results = await Promise.all(targets.map((id) => createAbsence(id, input)));
-      const merged = results.flatMap((r) => r.conflicts ?? []);
-      setConflicts(merged);
+      const result = await createAbsence(who, input);
+      setConflicts(result.conflicts ?? []);
       setConflictsSeen(true);
       await load();
     } catch (err) {
@@ -165,11 +163,6 @@ export default function OwnerTeamAbsenceScreen() {
     );
   }
 
-  const whoOptions: Array<{ key: string; label: string }> = [
-    { key: WHOLE_SALON, label: t('teamAbsenceWholeSalon') },
-    ...staff.map((s) => ({ key: s.id, label: s.displayName })),
-  ];
-
   return (
     <SafeAreaView style={styles.safeContainer}>
       <View style={styles.header}>
@@ -195,17 +188,25 @@ export default function OwnerTeamAbsenceScreen() {
         {/* For whom */}
         <Text style={styles.sectionHeading}>{t('teamAbsenceWhoHeading')}</Text>
         <View style={styles.chipWrap} accessibilityRole="radiogroup">
-          {whoOptions.map((option) => {
-            const checked = who === option.key;
+          {/* Whole-salon closure is a provider-wide block, not one absence per person. */}
+          <TouchableOpacity
+            style={styles.chip}
+            onPress={() => router.push('/(provider)/block-time')}
+            accessibilityRole="button"
+          >
+            <Text style={styles.chipText}>{t('teamAbsenceWholeSalon')}</Text>
+          </TouchableOpacity>
+          {staff.map((s) => {
+            const checked = who === s.id;
             return (
               <TouchableOpacity
-                key={option.key}
+                key={s.id}
                 style={[styles.chip, checked && styles.chipOn]}
-                onPress={() => setWho(option.key)}
+                onPress={() => setWho(s.id)}
                 accessibilityRole="radio"
                 accessibilityState={{ checked, selected: checked }}
               >
-                <Text style={[styles.chipText, checked && styles.chipTextOn]}>{option.label}</Text>
+                <Text style={[styles.chipText, checked && styles.chipTextOn]}>{s.displayName}</Text>
               </TouchableOpacity>
             );
           })}

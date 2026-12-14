@@ -37,35 +37,39 @@ export default function ProviderDashboardScreen() {
   const [teamCount, setTeamCount] = useState<number | null>(null);
   const [salonSchedule, setSalonSchedule] = useState<StaffScheduleDay[]>([]);
 
-  useEffect(() => {
-    if (!setup.featureEnabled) return;
-    let active = true;
-    (async () => {
-      const [servicesRes, staffRes, availRes] = await Promise.all([
-        apiJson<any>('/providers/me/services', { auth: true }).catch(() => null),
-        apiJson<any>('/providers/me/staff', { auth: true }).catch(() => null),
-        apiJson<any>('/providers/me/availability', { auth: true }).catch(() => null),
-      ]);
-      if (!active) return;
-      const services = Array.isArray(servicesRes?.data)
-        ? servicesRes.data
-        : Array.isArray(servicesRes)
-          ? servicesRes
-          : [];
-      const staff = Array.isArray(staffRes?.data)
-        ? staffRes.data
-        : Array.isArray(staffRes)
-          ? staffRes
-          : [];
-      const schedule = availRes?.schedule ?? availRes?.data?.schedule ?? [];
-      setServiceCount(services.length);
-      setTeamCount(staff.length);
-      setSalonSchedule(Array.isArray(schedule) ? (schedule as StaffScheduleDay[]) : []);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [setup.featureEnabled]);
+  // Reload the checklist counts on every focus so the Team row updates after a
+  // member is added (same pattern as useSetupStatus).
+  useFocusEffect(
+    useCallback(() => {
+      if (!setup.featureEnabled) return;
+      let active = true;
+      (async () => {
+        const [servicesRes, staffRes, availRes] = await Promise.all([
+          apiJson<any>('/providers/me/services', { auth: true }).catch(() => null),
+          apiJson<any>('/providers/me/staff', { auth: true }).catch(() => null),
+          apiJson<any>('/providers/me/availability', { auth: true }).catch(() => null),
+        ]);
+        if (!active) return;
+        const services = Array.isArray(servicesRes?.data)
+          ? servicesRes.data
+          : Array.isArray(servicesRes)
+            ? servicesRes
+            : [];
+        const staff = Array.isArray(staffRes?.data)
+          ? staffRes.data
+          : Array.isArray(staffRes)
+            ? staffRes
+            : [];
+        const schedule = availRes?.schedule ?? availRes?.data?.schedule ?? [];
+        setServiceCount(services.length);
+        setTeamCount(staff.length);
+        setSalonSchedule(Array.isArray(schedule) ? (schedule as StaffScheduleDay[]) : []);
+      })();
+      return () => {
+        active = false;
+      };
+    }, [setup.featureEnabled]),
+  );
 
   useEffect(() => {
     let active = true;

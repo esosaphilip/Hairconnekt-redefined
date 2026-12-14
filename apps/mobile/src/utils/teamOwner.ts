@@ -107,11 +107,25 @@ export function defaultScheduleFromSalonHours(
 
 const MINUTES_PER_DAY = 24 * 60;
 
+/**
+ * Normalises a Postgres `time` value ("HH:MM:SS") — or any "H:MM[:SS]" — to a
+ * zero-padded "HH:MM". Returns null for empty or unparseable input.
+ */
+export function toHhMm(time: string | null | undefined): string | null {
+  if (time == null) return null;
+  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(time.trim());
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours > 23 || minutes > 59) return null;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
 const toMinutes = (time: string | null | undefined): number => {
-  if (!time) return Number.NaN;
-  const match = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
-  if (!match) return Number.NaN;
-  return Number(match[1]) * 60 + Number(match[2]);
+  const normalised = toHhMm(time);
+  if (!normalised) return Number.NaN;
+  const [hours, minutes] = normalised.split(':');
+  return Number(hours) * 60 + Number(minutes);
 };
 
 /** True when every open staff day sits inside that day's salon opening hours. */
