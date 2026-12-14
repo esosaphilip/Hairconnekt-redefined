@@ -1,0 +1,474 @@
+// apps/mobile/src/app/(provider)/team/absence.tsx
+// 1.0.7 M1 — Owner team. Screen 8: add an absence (full days) for one person or
+// the whole salon; conflicts are surfaced and existing absences can be removed.
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  SafeAreaView,
+  TouchableOpacity,
+  ScrollView,
+  ActivityIndicator,
+} from 'react-native';
+import { useRouter, useLocalSearchParams } from 'expo-router';
+import { Feather } from '@expo/vector-icons';
+import { colors, fonts, fontSizes, spacing, borderRadius, layout } from '../../../theme';
+import { PrimaryButton } from '../../../components/PrimaryButton';
+import { GermanErrorBanner } from '../../../components/GermanErrorBanner';
+import { DateTimePickerModal } from '@/components/DateTimePickerModal';
+import { useLanguage } from '@/contexts/LanguageContext';
+import { createAbsence, deleteAbsence, listStaff } from '@/services/teamService';
+import { parseTeamError } from '@/utils/teamErrors';
+import { formatAbsenceRange } from '@/utils/teamFormat';
+import { fillTemplate } from '@/utils/teamOwner';
+import { todayIso } from '@/utils/teamOwnerData';
+import type { AbsenceReason, Staff, StaffBookingSummary } from '@/types/team';
+
+const REASONS: AbsenceReason[] = ['Urlaub', 'Krank', 'Sonstiges'];
+const WHOLE_SALON = '__salon__';
+
+const toIso = (date: Date): string =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
+    date.getDate(),
+  ).padStart(2, '0')}`;
+
+const toDisplay = (date: Date): string =>
+  `${String(date.getDate()).padStart(2, '0')}.${String(date.getMonth() + 1).padStart(2, '0')}.${date.getFullYear()}`;
+
+const parseIsoToDate = (iso: string): Date => {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+};
+
+export default function OwnerTeamAbsenceScreen() {
+  const router = useRouter();
+  const { t, lang } = useLanguage();
+  const { staffId } = useLocalSearchParams<{ staffId?: string }>();
+  const locale = lang === 'en' ? 'en-US' : 'de-DE';
+
+  const [staff, setStaff] = useState<Staff[]>([]);
+  const [who, setWho] = useState<string>(staffId || WHOLE_SALON);
+  const [startDate, setStartDate] = useState<Date>(parseIsoToDate(todayIso()));
+  const [endDate, setEndDate] = useState<Date>(parseIsoToDate(todayIso()));
+  const [reason, setReason] = useState<AbsenceReason>('Urlaub');
+
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [conflicts, setConflicts] = useState<StaffBookingSummary[]>([]);
+  const [conflictsSeen, setConflictsSeen] = useState(false);
+  const [rangeError, setRangeError] = useState(false);
+  const [errorVisible, setErrorVisible] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
+
+  const [pickerState, setPickerState] = useState<{ visible: boolean; field: 'start' | 'end' }>({
+    visible: false,
+    field: 'start',
+  });
+
+  const load = useCallback(async () => {
+    try {
+      setErrorVisible(false);
+      const list = await listStaff();
+      setStaff(Array.isArray(list) ? list : []);
+    } catch (err) {
+      const parsed = parseTeamError(err);
+      setErrorMessage(parsed.message);
+      setErrorVisible(true);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const selectedStaff = useMemo(
+    () => (who === WHOLE_SALON ? null : staff.find((s) => s.id === who) ?? null),
+    [who, staff],
+  );
+
+  const note = useMemo(() => {
+    if (who === WHOLE_SALON) return t('teamAbsenceNoteSalon');
+    return fillTemplate(t('teamAbsenceNoteStaff'), { name: selectedStaff?.displayName ?? '' });
+  }, [who, selectedStaff, t]);
+
+  const conflictSummary = useMemo(() => {
+    if (!conflictsSeen) return '';
+    if (conflicts.length === 0) return t('teamAbsenceNoConflict');
+    return conflicts.length === 1
+      ? t('teamAbsenceConflictOne')
+      : fillTemplate(t('teamAbsenceConflictMany'), { n: conflicts.length });
+  }, [conflicts, conflictsSeen, t]);
+
+  const openPicker = (field: 'start' | 'end') => setPickerState({ visible: true, field });
+
+  const handlePickerConfirm = (selected: Date) => {
+    if (pickerState.field === 'start') setStartDate(selected);
+    else setEndDate(selected);
+    setRangeError(false);
+    setPickerState((prev) => ({ ...prev, visible: false }));
+  };
+
+  const handleSave = async () => {
+    const startIso = toIso(startDate);
+    const endIso = toIso(endDate);
+    if (endIso < startIso) {
+      setRangeError(true);
+      return;
+    }
+    setRangeError(false);
+
+    try {
+      setSaving(true);
+      setErrorVisible(false);
+      setConflicts([]);
+      setConflictsSeen(false);
+      const input = { startDate: startIso, endDate: endIso, reason };
+      const targets = who === WHOLE_SALON ? staff.map((s) => s.id) : [who];
+      const results = await Promise.all(targets.map((id) => createAbsence(id, input)));
+      const merged = results.flatMap((r) => r.conflicts ?? []);
+      setConflicts(merged);
+      setConflictsSeen(true);
+      await load();
+    } catch (err) {
+      const parsed = parseTeamError(err);
+      setErrorMessage(parsed.message);
+      setErrorVisible(true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (memberId: string, blockId: string) => {
+    try {
+      setDeletingId(blockId);
+      setErrorVisible(false);
+      await deleteAbsence(memberId, blockId);
+      await load();
+    } catch (err) {
+      const parsed = parseTeamError(err);
+      setErrorMessage(parsed.message);
+      setErrorVisible(true);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  if (loading) {
+    return (
+      <View style={styles.loadingContainer}>
+        <ActivityIndicator size="large" color={colors.coral} />
+      </View>
+    );
+  }
+
+  const whoOptions: Array<{ key: string; label: string }> = [
+    { key: WHOLE_SALON, label: t('teamAbsenceWholeSalon') },
+    ...staff.map((s) => ({ key: s.id, label: s.displayName })),
+  ];
+
+  return (
+    <SafeAreaView style={styles.safeContainer}>
+      <View style={styles.header}>
+        <TouchableOpacity
+          style={styles.backButton}
+          onPress={() => router.back()}
+          accessibilityRole="button"
+          accessibilityLabel={t('back')}
+        >
+          <Feather name="arrow-left" size={fontSizes.xxl} color={colors.primary} />
+        </TouchableOpacity>
+        <Text style={styles.headerTitle}>{t('teamAbsenceTitle')}</Text>
+        <View style={{ width: layout.iconButton }} />
+      </View>
+
+      <ScrollView contentContainerStyle={styles.scrollContainer} showsVerticalScrollIndicator={false}>
+        <GermanErrorBanner
+          visible={errorVisible}
+          message={errorMessage}
+          onDismiss={() => setErrorVisible(false)}
+        />
+
+        {/* For whom */}
+        <Text style={styles.sectionHeading}>{t('teamAbsenceWhoHeading')}</Text>
+        <View style={styles.chipWrap} accessibilityRole="radiogroup">
+          {whoOptions.map((option) => {
+            const checked = who === option.key;
+            return (
+              <TouchableOpacity
+                key={option.key}
+                style={[styles.chip, checked && styles.chipOn]}
+                onPress={() => setWho(option.key)}
+                accessibilityRole="radio"
+                accessibilityState={{ checked, selected: checked }}
+              >
+                <Text style={[styles.chipText, checked && styles.chipTextOn]}>{option.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        {/* Dates (full days) */}
+        <View style={styles.dateRow}>
+          <View style={styles.dateField}>
+            <Text style={styles.label}>{t('teamAbsenceFrom')}</Text>
+            <TouchableOpacity
+              style={[styles.dateInput, rangeError && styles.inputError]}
+              onPress={() => openPicker('start')}
+              accessibilityRole="button"
+            >
+              <Text style={styles.dateValue}>{toDisplay(startDate)}</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={styles.dateField}>
+            <Text style={styles.label}>{t('teamAbsenceTo')}</Text>
+            <TouchableOpacity
+              style={[styles.dateInput, rangeError && styles.inputError]}
+              onPress={() => openPicker('end')}
+              accessibilityRole="button"
+            >
+              <Text style={styles.dateValue}>{toDisplay(endDate)}</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+        {rangeError && (
+          <View style={styles.errorRow}>
+            <Feather name="alert-circle" size={fontSizes.md} color={colors.error} />
+            <Text style={styles.errorText}>{t('teamAbsenceRangeError')}</Text>
+          </View>
+        )}
+
+        {/* Reason */}
+        <Text style={styles.sectionHeading}>{t('teamAbsenceReasonHeading')}</Text>
+        <View style={styles.chipWrap} accessibilityRole="radiogroup">
+          {REASONS.map((option) => {
+            const checked = reason === option;
+            return (
+              <TouchableOpacity
+                key={option}
+                style={[styles.chip, checked && styles.chipOn]}
+                onPress={() => setReason(option)}
+                accessibilityRole="radio"
+                accessibilityState={{ checked, selected: checked }}
+              >
+                <Text style={[styles.chipText, checked && styles.chipTextOn]}>{option}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        {/* Note + conflict summary */}
+        <View style={styles.warningCard}>
+          <Feather name="alert-circle" size={fontSizes.xl} color={colors.warningIcon} />
+          <Text style={styles.warningText}>
+            {note}
+            {conflictSummary ? ` ${conflictSummary}` : ''}
+          </Text>
+        </View>
+
+        {/* Conflicts returned by the backend */}
+        {conflictsSeen && conflicts.length > 0 && (
+          <View style={styles.conflictBlock}>
+            <Text style={styles.conflictHeading}>{t('teamAbsenceConflictHeading')}</Text>
+            {conflicts.map((booking) => (
+              <View key={booking.id} style={styles.bookingRow}>
+                <Text style={styles.bookingWhen}>
+                  {booking.date}, {booking.time}
+                </Text>
+                <Text style={styles.bookingWhat} numberOfLines={1}>
+                  {[booking.clientDisplayName, booking.services.join(', ')]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </Text>
+              </View>
+            ))}
+            <Text style={styles.conflictKeep}>{t('teamAbsenceConflictKeep')}</Text>
+          </View>
+        )}
+
+        {/* Existing absences for the selected person */}
+        {selectedStaff && selectedStaff.absences.length > 0 && (
+          <View style={styles.existingBlock}>
+            <Text style={styles.sectionHeading}>{t('teamAbsenceExistingHeading')}</Text>
+            {selectedStaff.absences.map((absence) => (
+              <View key={absence.id} style={styles.existingRow}>
+                <View style={styles.existingBody}>
+                  <Text style={styles.existingRange}>
+                    {formatAbsenceRange(
+                      { startDate: absence.startDate, endDate: absence.endDate },
+                      lang,
+                    )}
+                  </Text>
+                  <Text style={styles.existingReason}>{absence.reason}</Text>
+                </View>
+                <TouchableOpacity
+                  style={styles.deleteButton}
+                  onPress={() => handleDelete(selectedStaff.id, absence.id)}
+                  disabled={deletingId === absence.id}
+                  accessibilityRole="button"
+                >
+                  {deletingId === absence.id ? (
+                    <ActivityIndicator size="small" color={colors.error} />
+                  ) : (
+                    <Text style={styles.deleteText}>{t('teamAbsenceDelete')}</Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+            ))}
+          </View>
+        )}
+      </ScrollView>
+
+      <DateTimePickerModal
+        visible={pickerState.visible}
+        mode="date"
+        value={pickerState.field === 'start' ? startDate : endDate}
+        locale={locale}
+        cancelLabel={t('cancel')}
+        confirmLabel={t('done')}
+        onConfirm={handlePickerConfirm}
+        onCancel={() => setPickerState((prev) => ({ ...prev, visible: false }))}
+      />
+
+      <View style={styles.footer}>
+        <PrimaryButton label={t('teamAbsenceSave')} onPress={handleSave} loading={saving} />
+      </View>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeContainer: { flex: 1, backgroundColor: colors.background },
+  loadingContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    backgroundColor: colors.background,
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderBottomWidth: spacing.unit,
+    borderBottomColor: colors.border,
+  },
+  backButton: {
+    width: layout.iconButton,
+    height: layout.iconButton,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  headerTitle: { fontFamily: fonts.heading, fontSize: fontSizes.xl, color: colors.primary },
+  scrollContainer: { padding: spacing.lg, paddingBottom: spacing.xl2 },
+
+  sectionHeading: {
+    fontFamily: fonts.heading,
+    fontSize: fontSizes.lg,
+    color: colors.primary,
+    marginBottom: spacing.sm,
+  },
+
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginBottom: spacing.lg },
+  chip: {
+    minHeight: layout.iconButton + spacing.xxs,
+    paddingHorizontal: spacing.md,
+    borderRadius: borderRadius.pill,
+    borderWidth: spacing.unit,
+    borderColor: colors.textMuted3,
+    backgroundColor: colors.background,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  chipOn: { backgroundColor: colors.primary, borderColor: colors.primary },
+  chipText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.sm, color: colors.primary },
+  chipTextOn: { color: colors.background },
+
+  dateRow: { flexDirection: 'row', gap: spacing.sm, marginBottom: spacing.lg },
+  dateField: { flex: 1 },
+  label: {
+    fontFamily: fonts.bodyMedium,
+    fontSize: fontSizes.sm,
+    color: colors.textPrimary,
+    marginBottom: spacing.xs,
+  },
+  dateInput: {
+    height: layout.inputHeight,
+    borderRadius: borderRadius.sm,
+    borderWidth: spacing.unit,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surface,
+    paddingHorizontal: spacing.md,
+    justifyContent: 'center',
+  },
+  inputError: { borderColor: colors.error },
+  dateValue: { fontFamily: fonts.body, fontSize: fontSizes.md, color: colors.textPrimary },
+  errorRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xxs, marginTop: -spacing.sm, marginBottom: spacing.lg },
+  errorText: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.error, flex: 1 },
+
+  warningCard: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    backgroundColor: colors.orangeLight,
+    borderRadius: borderRadius.md,
+    padding: spacing.sm,
+    marginBottom: spacing.lg,
+  },
+  warningText: {
+    flex: 1,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.sm,
+    lineHeight: fontSizes.sm + spacing.xs,
+    color: colors.textPrimary,
+  },
+
+  conflictBlock: { marginBottom: spacing.lg },
+  conflictHeading: {
+    fontFamily: fonts.bodyBold,
+    fontSize: fontSizes.md,
+    color: colors.textPrimary,
+    marginBottom: spacing.xs,
+  },
+  bookingRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: spacing.unit,
+    borderBottomColor: colors.border,
+  },
+  bookingWhen: { width: spacing.xxxxxl + spacing.sm, fontFamily: fonts.bodyBold, fontSize: fontSizes.sm, color: colors.textPrimary },
+  bookingWhat: { flex: 1, fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary },
+  conflictKeep: {
+    fontFamily: fonts.body,
+    fontSize: fontSizes.sm,
+    color: colors.textSecondary,
+    marginTop: spacing.xs,
+  },
+
+  existingBlock: { marginBottom: spacing.lg },
+  existingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: spacing.unit,
+    borderBottomColor: colors.border,
+  },
+  existingBody: { flex: 1, gap: spacing.xxxs },
+  existingRange: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textPrimary },
+  existingReason: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary },
+  deleteButton: { minHeight: layout.iconButton, minWidth: layout.iconButton, alignItems: 'center', justifyContent: 'center' },
+  deleteText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.sm, color: colors.error },
+
+  footer: {
+    padding: spacing.md,
+    paddingBottom: spacing.lg,
+    borderTopWidth: spacing.unit,
+    borderTopColor: colors.border,
+    backgroundColor: colors.background,
+  },
+});

@@ -11,10 +11,15 @@ import { formatAmount, formatBookingTime } from '@/utils/format';
 import { apiFetch, apiJson } from '@/services/apiClient';
 import { debugError } from '@/utils/logger';
 import { getBookingLocation } from '@/utils/bookingLocation';
+import { useSetupStatus } from '../../hooks/useSetupStatus';
+import { buildSetupChecklist } from '@/utils/teamOwner';
+import { workingDaysLabel } from '@/utils/teamFormat';
+import type { StaffScheduleDay } from '@/types/team';
 
 export default function ProviderDashboardScreen() {
   const router = useRouter();
   const { t, lang } = useLanguage();
+  const setup = useSetupStatus();
   const [loading, setLoading] = useState(true);
   const [provider, setProvider] = useState<any>(null);
   const [isOnline, setIsOnline] = useState(true);
@@ -28,6 +33,39 @@ export default function ProviderDashboardScreen() {
   const [todayBookings, setTodayBookings] = useState<any[]>([]);
   const [unreadNotificationsCount, setUnreadNotificationsCount] = useState(0);
   const [now, setNow] = useState<Date>(new Date());
+  const [serviceCount, setServiceCount] = useState<number | null>(null);
+  const [teamCount, setTeamCount] = useState<number | null>(null);
+  const [salonSchedule, setSalonSchedule] = useState<StaffScheduleDay[]>([]);
+
+  useEffect(() => {
+    if (!setup.featureEnabled) return;
+    let active = true;
+    (async () => {
+      const [servicesRes, staffRes, availRes] = await Promise.all([
+        apiJson<any>('/providers/me/services', { auth: true }).catch(() => null),
+        apiJson<any>('/providers/me/staff', { auth: true }).catch(() => null),
+        apiJson<any>('/providers/me/availability', { auth: true }).catch(() => null),
+      ]);
+      if (!active) return;
+      const services = Array.isArray(servicesRes?.data)
+        ? servicesRes.data
+        : Array.isArray(servicesRes)
+          ? servicesRes
+          : [];
+      const staff = Array.isArray(staffRes?.data)
+        ? staffRes.data
+        : Array.isArray(staffRes)
+          ? staffRes
+          : [];
+      const schedule = availRes?.schedule ?? availRes?.data?.schedule ?? [];
+      setServiceCount(services.length);
+      setTeamCount(staff.length);
+      setSalonSchedule(Array.isArray(schedule) ? (schedule as StaffScheduleDay[]) : []);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [setup.featureEnabled]);
 
   useEffect(() => {
     let active = true;
@@ -199,6 +237,29 @@ export default function ProviderDashboardScreen() {
     );
   }
 
+  const showChecklist = setup.featureEnabled && !setup.bookable;
+  const doneMap = new Map(buildSetupChecklist(setup).map((row) => [row.key, row.done]));
+  const openDaysLabel = workingDaysLabel(salonSchedule, lang);
+  const hoursSub =
+    openDaysLabel && openDaysLabel !== '—'
+      ? `${openDaysLabel} ${t('teamChecklistHoursOpenSuffix')}`
+      : t('teamChecklistNotSet');
+  const servicesSub =
+    serviceCount && serviceCount > 0
+      ? `${serviceCount} ${serviceCount === 1 ? t('teamServicesSingular') : t('teamServicesPlural')} ${t('teamChecklistAdded')}`
+      : t('teamChecklistNotSet');
+  const teamSub =
+    teamCount === null || teamCount === 0
+      ? t('teamChecklistTeamMissing')
+      : teamCount === 1
+        ? `1 ${t('teamChecklistTeamSingular')}`
+        : `${teamCount} ${t('teamChecklistTeamPlural')}`;
+  const checklistRows = [
+    { key: 'hours', title: t('teamChecklistRowHours'), sub: hoursSub, route: '/(provider)/availability' },
+    { key: 'services', title: t('teamChecklistRowServices'), sub: servicesSub, route: '/(provider)/services' },
+    { key: 'staff', title: t('teamChecklistRowTeam'), sub: teamSub, route: '/(provider)/team' },
+  ];
+
   return (
     <SafeAreaView style={styles.safeContainer}>
       {/* Header */}
@@ -235,6 +296,38 @@ export default function ProviderDashboardScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContainer} showsVerticalScrollIndicator={false}>
+
+        {/* Screen 1 — salon setup checklist (team feature only, until bookable) */}
+        {showChecklist && (
+          <View style={styles.checklistBlock}>
+            <View style={styles.checklistBanner}>
+              <Feather name="alert-circle" size={fontSizes.xl} color={colors.warningIcon} />
+              <Text style={styles.checklistBannerText}>{t('teamChecklistBanner')}</Text>
+            </View>
+            <Text style={styles.checklistHeading}>{t('teamChecklistHeading')}</Text>
+            {checklistRows.map((row) => {
+              const done = doneMap.get(row.key as 'hours' | 'services' | 'staff') ?? false;
+              return (
+                <TouchableOpacity
+                  key={row.key}
+                  style={styles.checklistRow}
+                  onPress={() => router.push(row.route as any)}
+                  accessibilityRole="button"
+                >
+                  <View style={[styles.checkCircle, done ? styles.checkCircleDone : styles.checkCirclePending]}>
+                    {done && <Feather name="check" size={fontSizes.lg} color={colors.background} />}
+                  </View>
+                  <View style={styles.checklistTextWrap}>
+                    <Text style={styles.checklistRowTitle}>{row.title}</Text>
+                    <Text style={styles.checklistRowSub}>{row.sub}</Text>
+                  </View>
+                  <Feather name="chevron-right" size={fontSizes.lg} color={colors.textSecondary} />
+                </TouchableOpacity>
+              );
+            })}
+            <Text style={styles.checklistFooter}>{t('teamChecklistFooter')}</Text>
+          </View>
+        )}
 
         {/* Grace Period Banner */}
         <View style={styles.graceBanner}>
@@ -550,5 +643,60 @@ const styles = StyleSheet.create({
     fontFamily: fonts.bodyBold,
     fontSize: fontSizes.sm,
     color: colors.primary,
+  },
+
+  checklistBlock: { marginBottom: spacing.xl },
+  checklistBanner: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    backgroundColor: colors.orangeLight,
+    borderRadius: borderRadius.md,
+    padding: spacing.sm,
+  },
+  checklistBannerText: {
+    flex: 1,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.sm,
+    lineHeight: fontSizes.sm + spacing.xs,
+    color: colors.textPrimary,
+  },
+  checklistHeading: {
+    fontFamily: fonts.heading,
+    fontSize: fontSizes.lg,
+    color: colors.primary,
+    marginTop: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  checklistRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    minHeight: layout.avatarLg,
+    padding: spacing.sm,
+    backgroundColor: colors.surfaceCard,
+    borderRadius: borderRadius.md,
+    borderWidth: spacing.unit,
+    borderColor: colors.border,
+    marginBottom: spacing.sm,
+    ...shadows.card,
+  },
+  checkCircle: {
+    width: spacing.xl,
+    height: spacing.xl,
+    borderRadius: spacing.xl / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: spacing.unit + spacing.unit,
+  },
+  checkCircleDone: { backgroundColor: colors.green, borderColor: colors.green },
+  checkCirclePending: { backgroundColor: colors.background, borderColor: colors.textMuted3 },
+  checklistTextWrap: { flex: 1, gap: spacing.xxxs },
+  checklistRowTitle: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.textPrimary },
+  checklistRowSub: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary },
+  checklistFooter: {
+    fontFamily: fonts.body,
+    fontSize: fontSizes.sm,
+    lineHeight: fontSizes.sm + spacing.xs,
+    color: colors.textSecondary,
   },
 });

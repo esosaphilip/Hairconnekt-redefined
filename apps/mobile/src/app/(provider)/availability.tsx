@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, ScrollView, Switch, ActivityIndicator, Platform } from 'react-native';
+import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, ScrollView, Switch, ActivityIndicator, Platform, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { colors, fonts, fontSizes, spacing, borderRadius, layout } from '../../theme';
@@ -8,6 +8,8 @@ import { PrimaryButton } from '../../components/PrimaryButton';
 import { GermanErrorBanner } from '../../components/GermanErrorBanner';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { apiJson } from '@/services/apiClient';
+import { fillTemplate } from '@/utils/teamOwner';
+import type { AvailabilityUpdateResponse } from '@/types/team';
 const UI_DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
 const BUFFER_OPTIONS = [0, 15, 30, 45, 60];
 
@@ -132,13 +134,22 @@ export default function AvailabilityScreen() {
     try {
       setSaving(true);
       setErrorVisible(false);
-      await apiJson<any>('/providers/me/availability', {
+      const response = await apiJson<AvailabilityUpdateResponse>('/providers/me/availability', {
         method: 'PUT',
         auth: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ schedule, bufferMinutes }),
         timeoutMs: 20000,
       });
+
+      const clipped = response?.clippedStaff ?? [];
+      if (clipped.length > 0) {
+        Alert.alert(
+          fillTemplate(t('teamAvailabilityClipWarning'), {
+            names: clipped.map((member) => member.displayName).join(', '),
+          }),
+        );
+      }
 
       setShowToast(true);
       setTimeout(() => {
