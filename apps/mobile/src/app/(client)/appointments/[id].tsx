@@ -14,6 +14,7 @@ import { tokenStorage } from '../../../utils/token-storage';
 import { API } from '../../../utils/api';
 import { getBookingLocation } from '@/utils/bookingLocation';
 import { openDirections } from '@/utils/openDirections';
+import { bookingStaffDisplay } from '@/utils/teamClient';
 
 export default function AppointmentDetails() {
   const router = useRouter();
@@ -145,6 +146,9 @@ export default function AppointmentDetails() {
     tNotProvided: t('bookingLocationNoAddress'),
     tAtYourAddress: t('bookingLocationMobileAtClient'),
   });
+
+  // The appointment detail only ever shows a resolved person; classic salons show nothing.
+  const staffDisplay = bookingStaffDisplay({ staff: booking.staff ?? null });
 
   const openChat = async (providerUserId: string) => {
     if (!providerUserId) return;
@@ -295,6 +299,15 @@ export default function AppointmentDetails() {
             <Text style={styles.infoLabel}>{t('bookingServices')}</Text>
             <Text style={styles.infoValue}>{booking.services?.map((s: any) => s.name).join(', ')}</Text>
           </View>
+          
+          {staffDisplay.kind !== 'none' && (
+            <View style={styles.infoRow}>
+              <Text style={styles.infoLabel}>{t('teamClientTeamMemberLabel')}</Text>
+              <Text style={styles.infoValue}>
+                {staffDisplay.kind === 'name' ? staffDisplay.name : t('teamClientAssignedToSalon')}
+              </Text>
+            </View>
+          )}
           
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>{t('appointmentsDate')}</Text>

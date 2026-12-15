@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, Image, Dimensions, FlatList, SafeAreaView, Share } from 'react-native';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome5 } from '@expo/vector-icons';
@@ -15,8 +15,20 @@ import { ApiError, apiJson } from '@/services/apiClient';
 import { debugLog } from '@/utils/logger';
 import { tokenStorage } from '@/utils/token-storage';
 import { cancellationWindowHours } from '@/utils/cancellationWindow';
+import { formatAbsenceRange } from '../../../utils/teamFormat';
+import type { PublicTeamMember } from '../../../types/team';
 
 const { width } = Dimensions.get('window');
+
+// Design screen 16 initials palette — theme tokens only, cycled per person.
+const TEAM_AVATAR_PALETTE = [
+  { bg: colors.primaryLight, fg: colors.primary },
+  { bg: colors.tealLight, fg: colors.teal },
+  { bg: colors.orangeLight, fg: colors.orange },
+  { bg: colors.infoLight, fg: colors.blue },
+];
+
+const initialOf = (name?: string | null): string => (name?.trim().charAt(0) || '?').toUpperCase();
 
 type ProviderServiceItem = {
   id: string;
@@ -60,6 +72,8 @@ type ProviderProfileData = {
   isVerified?: boolean | null;
   userId?: string | null;
   user?: { id?: string | null } | null;
+  teamMode?: boolean | null;
+  team?: PublicTeamMember[] | null;
 };
 
 type ProviderDetailResponse = ProviderProfileData | { data?: ProviderProfileData | null };
@@ -97,13 +111,19 @@ export default function ProviderProfile() {
   const [portfolio, setPortfolio] = useState<ProviderPortfolioItem[]>([]);
   const [reviews, setReviews] = useState<ProviderReviewItem[]>([]);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'services' | 'gallery' | 'reviews'>('overview');
-  const tabs = [
-    { key: 'overview' as const, label: t('profileTabOverview') },
-    { key: 'services' as const, label: t('profileTabServices') },
-    { key: 'gallery' as const, label: t('profileTabGallery') },
-    { key: 'reviews' as const, label: t('profileTabReviews') },
+  const [activeTab, setActiveTab] = useState<'overview' | 'services' | 'team' | 'gallery' | 'reviews'>('overview');
+  const tabs: Array<{ key: typeof activeTab; label: string }> = [
+    { key: 'overview', label: t('profileTabOverview') },
+    { key: 'services', label: t('profileTabServices') },
   ];
+  // Team tab appears only when the public profile says the provider runs in team mode.
+  if (provider?.teamMode === true) {
+    tabs.push({ key: 'team', label: t('teamClientTabTeam') });
+  }
+  tabs.push(
+    { key: 'gallery', label: t('profileTabGallery') },
+    { key: 'reviews', label: t('profileTabReviews') },
+  );
 
   const providerRef = useRef<ProviderProfileData | null>(null);
   providerRef.current = provider;
@@ -146,6 +166,13 @@ export default function ProviderProfile() {
       fetchData(Boolean(providerRef.current && providerRef.current.id === id));
     }, [fetchData, id])
   );
+
+  // A refresh that turns team mode off must not leave the (then hidden) Team tab selected.
+  useEffect(() => {
+    if (activeTab === 'team' && provider?.teamMode !== true) {
+      setActiveTab('overview');
+    }
+  }, [provider?.teamMode, activeTab]);
 
   const coverImage = portfolio && portfolio.length > 0 ? portfolio[0].imageUrl : null;
   const providerId = id as string;
@@ -197,6 +224,7 @@ export default function ProviderProfile() {
   const totalReviews = Number.isFinite(totalReviewsNum) ? totalReviewsNum : 0;
   const specialisationTags = Array.isArray(provider.specialisationTags) ? provider.specialisationTags : Array.isArray(provider.specializations) ? provider.specializations : [];
   const minPrice = services.length > 0 ? Math.min(...services.map((s) => Number(s.price))) : (provider.startingPrice || 0);
+  const teamMembers: PublicTeamMember[] = Array.isArray(provider.team) ? provider.team : [];
 
   const openChat = async (recipientUserId: string) => {
     if (!recipientUserId) return;
@@ -328,7 +356,13 @@ export default function ProviderProfile() {
         {/* TABS HEADER */}
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.tabsScroll} contentContainerStyle={styles.tabsContainer}>
           {tabs.map((tab) => (
-            <TouchableOpacity key={tab.key} style={[styles.tabButton, activeTab === tab.key && styles.tabActive]} onPress={() => setActiveTab(tab.key)}>
+            <TouchableOpacity
+              key={tab.key}
+              style={[styles.tabButton, activeTab === tab.key && styles.tabActive]}
+              onPress={() => setActiveTab(tab.key)}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === tab.key }}
+            >
               <Text style={[styles.tabText, activeTab === tab.key && styles.tabTextActive]}>{tab.label}</Text>
             </TouchableOpacity>
           ))}
@@ -402,6 +436,39 @@ export default function ProviderProfile() {
               )}
               ListEmptyComponent={<Text style={styles.emptyText}>{t('profileNoServices')}</Text>}
             />
+          )}
+
+          {activeTab === 'team' && (
+            teamMembers.length === 0 ? (
+              <Text style={styles.emptyText}>{t('teamClientNoTeamAvailable')}</Text>
+            ) : (
+              <View style={styles.teamList}>
+                {teamMembers.map((member, index) => {
+                  const palette = TEAM_AVATAR_PALETTE[index % TEAM_AVATAR_PALETTE.length];
+                  return (
+                    <View key={member.id} style={styles.teamCard}>
+                      <View style={[styles.teamAvatar, { backgroundColor: palette.bg }]}>
+                        <Text style={[styles.teamAvatarText, { color: palette.fg }]}>{initialOf(member.displayName)}</Text>
+                      </View>
+                      <View style={styles.teamInfo}>
+                        <Text style={styles.teamName} numberOfLines={1}>{member.displayName}</Text>
+                        {member.serviceNames && member.serviceNames.length > 0 && (
+                          <Text style={styles.teamServices} numberOfLines={2}>{member.serviceNames.join(', ')}</Text>
+                        )}
+                      </View>
+                      {member.absence && (
+                        <View style={styles.absenceBadge}>
+                          <Feather name="slash" size={fontSizes.xs} color={colors.warningIcon} />
+                          <Text style={styles.absenceBadgeText} numberOfLines={1}>
+                            {t('teamClientNotAvailable').replace('{range}', formatAbsenceRange(member.absence, lang))}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+              </View>
+            )
           )}
 
           {activeTab === 'gallery' && (
@@ -565,7 +632,7 @@ const styles = StyleSheet.create({
 
   tabsScroll: { flexGrow: 0, borderBottomWidth: spacing.unit, borderBottomColor: colors.border },
   tabsContainer: { paddingHorizontal: spacing.lg, gap: spacing.md },
-  tabButton: { paddingBottom: spacing.sm, paddingHorizontal: spacing.sm, borderBottomWidth: spacing.xxxs, borderBottomColor: 'transparent' },
+  tabButton: { minHeight: spacing.xl + spacing.sm, justifyContent: 'center', paddingBottom: spacing.sm, paddingHorizontal: spacing.sm, borderBottomWidth: spacing.xxxs, borderBottomColor: 'transparent' },
   tabActive: { borderBottomColor: colors.primary },
   tabText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textSecondary },
   tabTextActive: { color: colors.primary, fontFamily: fonts.bodyBold },
@@ -589,6 +656,16 @@ const styles = StyleSheet.create({
   servicePrice: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.primary },
   selectButton: { backgroundColor: colors.primaryLight, paddingVertical: spacing.xs, paddingHorizontal: spacing.md, borderRadius: borderRadius.sm },
   selectButtonText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.sm, color: colors.primary },
+
+  teamList: { gap: spacing.xs },
+  teamCard: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: spacing.xxl + spacing.md, paddingVertical: spacing.sm, paddingHorizontal: spacing.md, backgroundColor: colors.surfaceCard, borderRadius: borderRadius.md, ...shadows.card },
+  teamAvatar: { width: layout.avatarSm, height: layout.avatarSm, borderRadius: borderRadius.full, alignItems: 'center', justifyContent: 'center' },
+  teamAvatarText: { fontFamily: fonts.heading, fontSize: fontSizes.md },
+  teamInfo: { flex: 1, gap: spacing.xxxs },
+  teamName: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.textPrimary },
+  teamServices: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary },
+  absenceBadge: { flexDirection: 'row', alignItems: 'center', gap: spacing.xxs, backgroundColor: colors.orangeLight, borderRadius: borderRadius.sm, paddingVertical: spacing.xxxs, paddingHorizontal: spacing.xs },
+  absenceBadgeText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.xs, color: colors.warningIcon },
 
   galleryGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between' },
   galleryImageContainer: { width: '48%', height: width * 0.48, borderRadius: borderRadius.md, overflow: 'hidden', marginBottom: spacing.md },
