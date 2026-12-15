@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, Image, Dimensions, FlatList, SafeAreaView, Share } from 'react-native';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome5 } from '@expo/vector-icons';
@@ -166,6 +166,13 @@ export default function ProviderProfile() {
       fetchData(Boolean(providerRef.current && providerRef.current.id === id));
     }, [fetchData, id])
   );
+
+  // A refresh that turns team mode off must not leave the (then hidden) Team tab selected.
+  useEffect(() => {
+    if (activeTab === 'team' && provider?.teamMode !== true) {
+      setActiveTab('overview');
+    }
+  }, [provider?.teamMode, activeTab]);
 
   const coverImage = portfolio && portfolio.length > 0 ? portfolio[0].imageUrl : null;
   const providerId = id as string;

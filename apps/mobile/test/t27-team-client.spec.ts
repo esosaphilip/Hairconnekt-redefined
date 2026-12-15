@@ -380,6 +380,40 @@ describe('T27 buildBookingStepPath', () => {
     };
     expect(buildBookingDetailsPath(input)).toBe(buildBookingStepPath('details', input));
   });
+
+  it('keeps serviceNames and totalDuration on the date & time path (details → date & time)', () => {
+    const path = buildBookingStepPath('datetime', {
+      providerId: 'p1',
+      selectedServiceIds: 's1,s2',
+      totalPrice: '80.00',
+      teamMode: true,
+      totalSteps: 5,
+      staffId: 'st-1',
+      staffName: 'Amaka',
+      serviceNames: 'Cut, Colour',
+      totalDuration: '90',
+    });
+    expect(path).toContain('serviceNames=Cut%2C+Colour');
+    expect(path).toContain('totalDuration=90');
+  });
+
+  it('buildBookingDetailsPath keeps serviceNames and totalDuration (login redirect / alternative)', () => {
+    const path = buildBookingDetailsPath({
+      providerId: 'p1',
+      selectedServiceIds: 's1,s2',
+      totalPrice: '80.00',
+      date: '2026-12-18',
+      time: '11:30',
+      teamMode: true,
+      staffId: 'st-1',
+      staffName: 'Amaka',
+      totalSteps: 5,
+      serviceNames: 'Cut, Colour',
+      totalDuration: '90',
+    });
+    expect(path).toContain('serviceNames=Cut%2C+Colour');
+    expect(path).toContain('totalDuration=90');
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

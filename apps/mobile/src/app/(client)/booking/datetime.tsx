@@ -97,6 +97,8 @@ export default function ClientBookingDateTime() {
   const [errorVisible, setErrorVisible] = useState(false);
   // Only the latest slots request may set slots, nextAvailableDate, the error state and loading.
   const slotsRequestIdRef = useRef(0);
+  // A pending „Weiter" must not navigate or show an error once the scope or the step changed.
+  const nextRequestIdRef = useRef(0);
 
   const serviceIds = useMemo(
     () => selectedServiceIdsValue.split(',').map((id) => id.trim()).filter(Boolean),
@@ -110,6 +112,11 @@ export default function ClientBookingDateTime() {
     if (teamModeValue && staffIdValue) options.staffId = staffIdValue;
     return options;
   }, [serviceIds, teamModeValue, staffIdValue]);
+
+  // Changing the date, the time or the slots scope invalidates any pending „Weiter" check.
+  useEffect(() => {
+    nextRequestIdRef.current += 1;
+  }, [slotsOptions, selectedDate, selectedTime]);
 
   // Team flow adds the person step (step 3) unless it was skipped (step 2). Classic stays 2 of 4.
   const stepNumber = teamModeValue ? (Number(normalizeParam(totalSteps)) >= 5 ? 3 : 2) : 2;
@@ -234,8 +241,12 @@ export default function ClientBookingDateTime() {
   const handleNext = async () => {
     if (!selectedDate || !selectedTime) return;
 
+    // „Ändern"/back, a new day/time or a new scope bumps this ref and cancels this check.
+    const requestId = ++nextRequestIdRef.current;
+
     try {
       const payload = await getSlots(providerIdValue, selectedDate, slotsOptions);
+      if (requestId !== nextRequestIdRef.current) return;
       const freshSlots = extractSlots(payload);
 
       const stillAvailable = freshSlots.find(
@@ -252,11 +263,14 @@ export default function ClientBookingDateTime() {
         return;
       }
     } catch (error) {
+      if (requestId !== nextRequestIdRef.current) return;
       const status = error instanceof ApiError ? error.status : undefined;
       setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
       setErrorVisible(true);
       return;
     }
+
+    if (requestId !== nextRequestIdRef.current) return;
 
     router.push({
       pathname: '/(client)/booking/details',
@@ -290,6 +304,7 @@ export default function ClientBookingDateTime() {
 
   // The booking screens are tab routes, so back() leaves the flow — go to the previous step explicitly.
   const goToStaffStep = () => {
+    nextRequestIdRef.current += 1;
     router.push(
       buildBookingStepPath('staff', {
         providerId: providerIdValue,
@@ -304,6 +319,7 @@ export default function ClientBookingDateTime() {
   };
 
   const goToPreviousStep = () => {
+    nextRequestIdRef.current += 1;
     // In the full team flow the previous step is the person step; otherwise it is the services step.
     if (teamModeValue && stepTotal >= 5) {
       goToStaffStep();

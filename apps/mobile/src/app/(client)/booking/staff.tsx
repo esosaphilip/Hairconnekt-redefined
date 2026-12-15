@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, SafeAreaView, ScrollView, ActivityIndicator } from 'react-native';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { colors, fonts, fontSizes, spacing, borderRadius, shadows, layout } from '../../../theme';
 import { GermanErrorBanner } from '../../../components/GermanErrorBanner';
@@ -60,57 +60,63 @@ export default function ClientBookingStaff() {
     [selectedServiceIdsValue],
   );
 
-  useEffect(() => {
-    if (noneOffersValue || !providerIdValue) {
-      setIsLoading(false);
-      return;
-    }
-    let active = true;
-    const load = async () => {
-      try {
-        setIsLoading(true);
-        setErrorVisible(false);
-        const list = await listPublicStaff(providerIdValue, { serviceIds });
-        if (!active) return;
-        setStaff(list);
-        // A person who no longer offers the services must not stay picked.
-        setPickedStaffId((previous) => reconcileStaffPick(previous, list));
-        setEmptyOffers(list.length === 0);
-
-        // Defensive: with a single offering person the person step is skipped entirely.
-        const plan = buildStepPlan({ teamMode: true, offeringStaffIds: list.map((s) => s.id) });
-        if (plan.staffStepSkipped && plan.skippedStaffId) {
-          router.replace({
-            pathname: '/(client)/booking/datetime',
-            params: {
-              providerId: providerIdValue,
-              selectedServiceIds: selectedServiceIdsValue,
-              totalPrice: totalPriceValue,
-              teamMode: '1',
-              totalSteps: String(plan.totalSteps),
-              staffId: plan.skippedStaffId,
-              staffName: list.find((s) => s.id === plan.skippedStaffId)?.displayName ?? '',
-              serviceNames: serviceNamesValue,
-              totalDuration: totalDurationValue,
-            },
-          });
-        }
-      } catch (error) {
-        if (!active) return;
-        const status = error instanceof ApiError ? error.status : undefined;
-        setErrorMessage(mapHttpError(status, undefined, lang));
-        setErrorVisible(true);
-        setStaff([]);
-        setEmptyOffers(false);
-      } finally {
-        if (active) setIsLoading(false);
+  // Reload on every focus: coming back from the date & time step (e.g. "Ändern") must show a
+  // fresh list, not a stale "nobody offers" result from an earlier scope.
+  useFocusEffect(
+    useCallback(() => {
+      if (noneOffersValue || !providerIdValue) {
+        setIsLoading(false);
+        return;
       }
-    };
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [providerIdValue, noneOffersValue, selectedServiceIdsValue]);
+      let active = true;
+      const load = async () => {
+        try {
+          setIsLoading(true);
+          setErrorVisible(false);
+          // A stale empty result must not hide the loader or block „Weiter" while we load.
+          setEmptyOffers(false);
+          const list = await listPublicStaff(providerIdValue, { serviceIds });
+          if (!active) return;
+          setStaff(list);
+          // A person who no longer offers the services must not stay picked.
+          setPickedStaffId((previous) => reconcileStaffPick(previous, list));
+          setEmptyOffers(list.length === 0);
+
+          // Defensive: with a single offering person the person step is skipped entirely.
+          const plan = buildStepPlan({ teamMode: true, offeringStaffIds: list.map((s) => s.id) });
+          if (plan.staffStepSkipped && plan.skippedStaffId) {
+            router.replace({
+              pathname: '/(client)/booking/datetime',
+              params: {
+                providerId: providerIdValue,
+                selectedServiceIds: selectedServiceIdsValue,
+                totalPrice: totalPriceValue,
+                teamMode: '1',
+                totalSteps: String(plan.totalSteps),
+                staffId: plan.skippedStaffId,
+                staffName: list.find((s) => s.id === plan.skippedStaffId)?.displayName ?? '',
+                serviceNames: serviceNamesValue,
+                totalDuration: totalDurationValue,
+              },
+            });
+          }
+        } catch (error) {
+          if (!active) return;
+          const status = error instanceof ApiError ? error.status : undefined;
+          setErrorMessage(mapHttpError(status, undefined, lang));
+          setErrorVisible(true);
+          setStaff([]);
+          setEmptyOffers(false);
+        } finally {
+          if (active) setIsLoading(false);
+        }
+      };
+      void load();
+      return () => {
+        active = false;
+      };
+    }, [providerIdValue, noneOffersValue, selectedServiceIdsValue]),
+  );
 
   const plan = useMemo(
     () => buildStepPlan({ teamMode: true, offeringStaffIds: staff.map((s) => s.id) }),

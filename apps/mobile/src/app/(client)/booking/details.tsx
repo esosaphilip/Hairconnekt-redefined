@@ -62,8 +62,19 @@ const extractServices = (payload: ProviderServicesResponse): ProviderService[] =
 
 export default function BookingDetails() {
   const router = useRouter();
-  const { providerId, selectedServiceIds, totalPrice, date, time, teamMode, staffId, staffName, totalSteps } =
-    useLocalSearchParams();
+  const {
+    providerId,
+    selectedServiceIds,
+    totalPrice,
+    date,
+    time,
+    teamMode,
+    staffId,
+    staffName,
+    totalSteps,
+    serviceNames: serviceNamesParam,
+    totalDuration: totalDurationParam,
+  } = useLocalSearchParams();
   const { t, lang } = useLanguage();
 
   const providerIdValue = normalizeParam(providerId);
@@ -75,6 +86,9 @@ export default function BookingDetails() {
   const staffIdValue = normalizeParam(staffId);
   const staffNameValue = normalizeParam(staffName);
   const totalStepsValue = Number(normalizeParam(totalSteps)) || 4;
+  // Carried back to the date & time step so the person card keeps the service summary.
+  const serviceNamesParamValue = normalizeParam(serviceNamesParam);
+  const totalDurationParamValue = normalizeParam(totalDurationParam);
   // Classic flow and the team skip-step flow both have 4 steps; the full team flow has 5.
   const detailsStepNumber = totalStepsValue >= 5 ? 4 : 3;
   const takenDateLabel = formatShortDate(dateValue, lang);
@@ -237,6 +251,8 @@ export default function BookingDetails() {
           staffId: staffIdValue,
           staffName: staffNameValue,
           totalSteps: totalStepsValue,
+          serviceNames: serviceNamesParamValue,
+          totalDuration: totalDurationParamValue,
         });
         router.replace(`/(auth)/login?returnTo=${encodeURIComponent(destination)}` as any);
         return;
@@ -341,6 +357,8 @@ export default function BookingDetails() {
           staffId: staffIdValue,
           staffName: staffNameValue,
           totalSteps: totalStepsValue,
+          serviceNames: serviceNamesParamValue,
+          totalDuration: totalDurationParamValue,
         });
         router.replace(`/(auth)/login?returnTo=${encodeURIComponent(destination)}` as any);
         return;
@@ -393,6 +411,8 @@ export default function BookingDetails() {
       staffId: staffIdValue,
       staffName: staffNameValue,
       totalSteps: totalStepsValue,
+      serviceNames: serviceNamesParamValue,
+      totalDuration: totalDurationParamValue,
     });
     router.replace(destination as any);
   };
@@ -408,6 +428,8 @@ export default function BookingDetails() {
         totalSteps: totalStepsValue,
         staffId: staffIdValue,
         staffName: staffNameValue,
+        serviceNames: serviceNamesParamValue,
+        totalDuration: totalDurationParamValue,
       }) as any,
     );
   };

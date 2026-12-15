@@ -178,16 +178,16 @@ export interface BookingDetailsPathInput {
   staffId?: string;
   staffName?: string;
   totalSteps?: number;
+  /** Comma-separated service names carried between the booking steps (team flow). */
+  serviceNames?: string;
+  /** Total duration carried between the booking steps (team flow). */
+  totalDuration?: string;
 }
 
 /** The booking stages that are reachable as their own route. */
 export type BookingStepRoute = 'services' | 'staff' | 'datetime' | 'details';
 
 export interface BookingStepPathInput extends BookingDetailsPathInput {
-  /** Comma-separated service names shown on the staff step. */
-  serviceNames?: string;
-  /** Total duration shown on the staff step. */
-  totalDuration?: string;
   /** True when nobody in the team offers the services (staff step screen 18). */
   noneOffers?: boolean;
 }
