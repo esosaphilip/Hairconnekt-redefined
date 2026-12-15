@@ -12,6 +12,7 @@ import { formatReviewCount } from '@/utils/format';
 import { debugError } from '@/utils/logger';
 import { signOutDestination } from '../../../utils/roleRouting';
 import { dismissAllThenReplace } from '../../../utils/useGroupRoleGuard';
+import { useSetupStatus } from '../../../hooks/useSetupStatus';
 
 type PickedImageAsset = {
   uri: string;
@@ -36,6 +37,7 @@ const inferFileName = (uri: string, fallback: string): string => {
 export default function ProviderProfileHubScreen() {
   const router = useRouter();
   const { t, lang } = useLanguage();
+  const { featureEnabled } = useSetupStatus();
   const [provider, setProvider] = useState<any>(null);
   const [user, setUser] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -242,6 +244,18 @@ export default function ProviderProfileHubScreen() {
             <Feather name="chevron-right" size={fontSizes.xl} color={colors.textTertiary} />
           </TouchableOpacity>
 
+          {featureEnabled && (
+            <TouchableOpacity style={styles.menuCard} onPress={() => router.push('/(provider)/team')}>
+              <View style={[styles.menuCardLeft, { gap: spacing.sm }]}>
+                <Text style={styles.menuCardText}>{t('teamMenuTitle')}</Text>
+                <View style={styles.newBadge}>
+                  <Text style={styles.newBadgeText}>{t('teamMenuBadgeNew')}</Text>
+                </View>
+              </View>
+              <Feather name="chevron-right" size={fontSizes.xl} color={colors.textTertiary} />
+            </TouchableOpacity>
+          )}
+
           <TouchableOpacity style={styles.menuCard} onPress={() => router.push('/(provider)/portfolio')}>
             <View style={styles.menuCardLeft}>
               <Text style={styles.menuCardText}>{t('providerPortfolio')}</Text>
@@ -369,6 +383,13 @@ const styles = StyleSheet.create({
   },
   menuCardLeft: { flexDirection: 'row', alignItems: 'center' },
   menuCardText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textPrimary },
+  newBadge: {
+    backgroundColor: colors.coral,
+    borderRadius: borderRadius.sm,
+    paddingHorizontal: spacing.xs,
+    paddingVertical: spacing.unit,
+  },
+  newBadgeText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.xs, color: colors.background },
   switchModeCard: { borderWidth: spacing.unit, borderColor: colors.teal, marginTop: spacing.lg },
   switchModeText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.teal },
 

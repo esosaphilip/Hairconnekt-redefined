@@ -565,12 +565,11 @@ describe('T25 translation files: wired, no overlapping keys', () => {
     }
   });
 
-  it('teamOwner holds exactly the e-mail-status keys used by M0 code, nothing else', () => {
-    expect(Object.keys(TEAM_OWNER_TRANSLATIONS).sort()).toEqual([
-      'teamEmailStatusActive',
-      'teamEmailStatusNone',
-      'teamEmailStatusOff',
-    ]);
+  it('teamOwner contains the e-mail-status keys used by M0 code (M1 adds its own copy)', () => {
+    const keys = Object.keys(TEAM_OWNER_TRANSLATIONS);
+    for (const key of ['teamEmailStatusActive', 'teamEmailStatusNone', 'teamEmailStatusOff']) {
+      expect(keys).toContain(key);
+    }
   });
 
   it('teamOwnerBookings is intentionally empty in M0 (copy comes from the design later)', () => {
