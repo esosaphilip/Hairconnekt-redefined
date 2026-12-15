@@ -9,6 +9,8 @@ import { useLanguage } from '@/contexts/LanguageContext';
 import { formatAmount } from '@/utils/format';
 import { ApiError, apiJson } from '@/services/apiClient';
 import { tokenStorage } from '@/utils/token-storage';
+import { listPublicStaff } from '@/services/teamService';
+import { buildStepPlan } from '@/utils/teamClient';
 
 type BookingService = {
   id: string;
@@ -44,14 +46,31 @@ export default function ClientBookingServices() {
   const [errorVisible, setErrorVisible] = useState(false);
   const [sections, setSections] = useState<ServiceSection[]>([]);
   const [selectedServices, setSelectedServices] = useState<Map<string, BookingService>>(new Map());
+  const [teamMode, setTeamMode] = useState(false);
+  const [isRouting, setIsRouting] = useState(false);
 
   useEffect(() => {
     if (providerIdValue) {
       void fetchServices();
+      void fetchProviderMode();
     } else {
       setIsLoading(false);
     }
   }, [providerIdValue]);
+
+  // Spec 1.0.7 §2 rule 8 — the person step only exists when the public profile says `teamMode`.
+  const fetchProviderMode = async () => {
+    try {
+      const profile = await apiJson<{ teamMode?: boolean }>(`/providers/${providerIdValue}`, {
+        auth: false,
+        retryCount: 1,
+      });
+      setTeamMode(Boolean(profile?.teamMode));
+    } catch {
+      // A failed profile read must never block booking — fall back to the classic flow.
+      setTeamMode(false);
+    }
+  };
 
   const fetchServices = async () => {
     try {
@@ -114,17 +133,87 @@ export default function ClientBookingServices() {
     return sum;
   }, [selectedServices]);
 
-  const handleNext = () => {
-    if (selectedServices.size === 0 || !providerIdValue) return;
-    const serviceIds = Array.from(selectedServices.keys()).join(',');
-    router.push({
-      pathname: '/(client)/booking/datetime',
-      params: {
-        providerId: providerIdValue,
-        selectedServiceIds: serviceIds,
-        totalPrice: totalSum.toFixed(2),
-      },
+  const totalDuration = useMemo(() => {
+    let sum = 0;
+    selectedServices.forEach((service) => {
+      sum += Number(service.durationMinutes || 0);
     });
+    return sum;
+  }, [selectedServices]);
+
+  const serviceNames = useMemo(
+    () => Array.from(selectedServices.values()).map((service) => service.name).join(', '),
+    [selectedServices],
+  );
+
+  // Team providers add the person step → 5 steps; classic keeps today's 4.
+  const totalSteps = teamMode ? 5 : 4;
+
+  const handleNext = async () => {
+    if (selectedServices.size === 0 || !providerIdValue || isRouting) return;
+    const serviceIds = Array.from(selectedServices.keys());
+    const joinedIds = serviceIds.join(',');
+
+    const commonParams = {
+      providerId: providerIdValue,
+      selectedServiceIds: joinedIds,
+      totalPrice: totalSum.toFixed(2),
+    };
+
+    // Classic flow is unchanged apart from the serviceIds the next steps already carry.
+    if (!teamMode) {
+      router.push({ pathname: '/(client)/booking/datetime', params: commonParams });
+      return;
+    }
+
+    // Team flow: the person step depends on who offers the selected services.
+    try {
+      setIsRouting(true);
+      const staff = await listPublicStaff(providerIdValue, { serviceIds });
+      const plan = buildStepPlan({ teamMode: true, offeringStaffIds: staff.map((s) => s.id) });
+
+      const teamParams = {
+        ...commonParams,
+        serviceNames,
+        totalDuration: String(totalDuration),
+      };
+
+      // Screen 18 — nobody offers this combination.
+      if (plan.noneOffers) {
+        router.push({
+          pathname: '/(client)/booking/staff',
+          params: { ...teamParams, noneOffers: '1', totalSteps: String(plan.totalSteps) },
+        });
+        return;
+      }
+
+      // Skip rule — exactly one person offers the services: go straight to step 3.
+      if (plan.staffStepSkipped) {
+        router.push({
+          pathname: '/(client)/booking/datetime',
+          params: {
+            ...teamParams,
+            teamMode: '1',
+            totalSteps: String(plan.totalSteps),
+            staffId: plan.skippedStaffId ?? '',
+            staffName: staff.find((s) => s.id === plan.skippedStaffId)?.displayName ?? '',
+          },
+        });
+        return;
+      }
+
+      // Screen 17 — choose a person.
+      router.push({
+        pathname: '/(client)/booking/staff',
+        params: { ...teamParams, noneOffers: '0', totalSteps: String(plan.totalSteps) },
+      });
+    } catch (error) {
+      const status = error instanceof ApiError ? error.status : undefined;
+      setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
+      setErrorVisible(true);
+    } finally {
+      setIsRouting(false);
+    }
   };
 
   const renderService = ({ item }: { item: BookingService }) => {
@@ -175,12 +264,14 @@ export default function ClientBookingServices() {
       </View>
       
       <View style={styles.stepIndicatorContainer}>
-        <Text style={styles.stepText}>{t('bookingStep')} 1 {t('bookingOf')} 4</Text>
+        <Text style={styles.stepText}>{t('bookingStep')} 1 {t('bookingOf')} {totalSteps}</Text>
         <View style={styles.stepBarRow}>
-          <View style={[styles.stepSegment, styles.stepSegmentActive]} />
-          <View style={styles.stepSegment} />
-          <View style={styles.stepSegment} />
-          <View style={styles.stepSegment} />
+          {Array.from({ length: totalSteps }).map((_, index) => (
+            <View
+              key={index}
+              style={[styles.stepSegment, index === 0 && styles.stepSegmentActive]}
+            />
+          ))}
         </View>
       </View>
 
@@ -213,9 +304,9 @@ export default function ClientBookingServices() {
             </Text>
           </View>
           <TouchableOpacity 
-            style={[styles.nextButton, selectedServices.size === 0 && styles.nextButtonDisabled]} 
-            onPress={handleNext}
-            disabled={selectedServices.size === 0}
+            style={[styles.nextButton, (selectedServices.size === 0 || isRouting) && styles.nextButtonDisabled]} 
+            onPress={() => void handleNext()}
+            disabled={selectedServices.size === 0 || isRouting}
           >
             <Text style={styles.nextButtonText}>{t('next')}</Text>
           </TouchableOpacity>

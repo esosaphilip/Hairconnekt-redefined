@@ -8,6 +8,10 @@ import { mapHttpError } from '../../../../utils/error-messages';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { ApiError, apiJson } from '@/services/apiClient';
 import { formatBookingTime } from '@/utils/format';
+import { parseTeamError } from '@/utils/teamErrors';
+import { mapSlotAlternatives, type SlotAlternativeOption } from '@/utils/teamClient';
+import { formatShortDate } from '@/utils/teamFormat';
+import { SlotTakenSheet } from '@/components/team/client/SlotTakenSheet';
 
 type BookingProviderInfo = {
   id: string;
@@ -23,12 +27,18 @@ type BookingServiceInfo = {
   name: string;
 };
 
+type BookingStaffInfo = {
+  id: string;
+  displayName: string | null;
+};
+
 type RescheduleBooking = {
   id: string;
   scheduledDate?: string | null;
   scheduledTime?: string | null;
   provider?: BookingProviderInfo | null;
   services?: BookingServiceInfo[] | null;
+  staff?: BookingStaffInfo | null;
 };
 
 type BookingDetailResponse = RescheduleBooking | { data?: RescheduleBooking | null };
@@ -76,6 +86,8 @@ export default function RescheduleAppointment() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorVisible, setErrorVisible] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  // Screen 21 — set when a 409 carries `alternatives`.
+  const [slotTaken, setSlotTaken] = useState<{ alternatives: SlotAlternativeOption[] } | null>(null);
 
   // Calendar Helpers
   const daysInMonth = (year: number, month: number) => new Date(year, month + 1, 0).getDate();
@@ -160,8 +172,13 @@ export default function RescheduleAppointment() {
         setIsSlotsLoading(true);
         setErrorVisible(false);
         setSelectedTime('');
+        // Spec rule 4 — every slots request is scoped to the booked services.
+        const serviceIds = (booking.services ?? [])
+          .map((service) => service.id)
+          .filter((serviceId): serviceId is string => Boolean(serviceId));
+        const serviceQuery = serviceIds.length > 0 ? `&serviceIds=${serviceIds.join(',')}` : '';
         const response = await apiJson<SlotsResponse>(
-          `/providers/${booking.provider.id}/slots?date=${selectedDate}`,
+          `/providers/${booking.provider.id}/slots?date=${selectedDate}${serviceQuery}`,
           {
             auth: true,
           },
@@ -182,16 +199,13 @@ export default function RescheduleAppointment() {
     fetchSlots();
   }, [selectedDate, booking, lang]);
 
-  const submitReschedule = async () => {
-    Keyboard.dismiss();
-    if (!selectedDate || !selectedTime) return;
-
+  const performReschedule = async (date: string, time: string) => {
     // Validate formats before sending
     const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
     const timeRegex = /^\d{2}:\d{2}$/;
-    const cleanTime = selectedTime.substring(0, 5);
+    const cleanTime = time.substring(0, 5);
 
-    if (!dateRegex.test(selectedDate) || !timeRegex.test(cleanTime)) {
+    if (!dateRegex.test(date) || !timeRegex.test(cleanTime)) {
       setErrorMessage(t('bookingInvalidSlot'));
       setErrorVisible(true);
       return;
@@ -208,7 +222,7 @@ export default function RescheduleAppointment() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          scheduledDate: selectedDate,
+          scheduledDate: date,
           scheduledTime: cleanTime,
           reason: reason.trim() || undefined,
         }),
@@ -218,6 +232,16 @@ export default function RescheduleAppointment() {
       router.replace(`/(client)/appointments/${id}`);
 
     } catch (error) {
+      // Screen 21 — a team 409 carrying `alternatives` opens the "slot taken" sheet.
+      const teamError = parseTeamError(error);
+      const alternatives = mapSlotAlternatives(teamError.alternatives, lang);
+      if (
+        (teamError.code === 'SLOT_TAKEN' || teamError.code === 'STAFF_NOT_AVAILABLE') &&
+        alternatives.length > 0
+      ) {
+        setSlotTaken({ alternatives });
+        return;
+      }
       if (error instanceof ApiError && error.status === 409) {
         setErrorMessage(t('bookingSlotTaken'));
       } else if (error instanceof ApiError && error.status === 400) {
@@ -233,6 +257,21 @@ export default function RescheduleAppointment() {
       setIsSubmitting(false);
     }
   };
+
+  const submitReschedule = () => {
+    Keyboard.dismiss();
+    if (!selectedDate || !selectedTime) return;
+    void performReschedule(selectedDate, selectedTime);
+  };
+
+  // Screen 21: retry the reschedule with the tapped alternative (same booking + person).
+  const handleSelectAlternative = (option: SlotAlternativeOption) => {
+    setSlotTaken(null);
+    void performReschedule(option.date, option.time);
+  };
+
+  // Screen 21: keep the user on the calendar to pick another time.
+  const handleChooseOtherTime = () => setSlotTaken(null);
 
   const formatOutputDate = (dateStr: string) => {
     if (!dateStr) return '';
@@ -460,6 +499,16 @@ export default function RescheduleAppointment() {
           </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
+
+      <SlotTakenSheet
+        visible={slotTaken !== null}
+        alternatives={slotTaken?.alternatives ?? []}
+        dateLabel={formatShortDate(selectedDate, lang)}
+        time={selectedTime}
+        staffName={booking?.staff?.displayName ?? null}
+        onSelect={handleSelectAlternative}
+        onChooseOtherTime={handleChooseOtherTime}
+      />
     </SafeAreaView>
   );
 }

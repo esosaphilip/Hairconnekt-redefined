@@ -12,6 +12,8 @@ import { apiJson } from '@/services/apiClient';
 import { debugError } from '@/utils/logger';
 import { getBookingLocation } from '../../../utils/bookingLocation';
 import { openDirections } from '../../../utils/openDirections';
+import { bookingStaffDisplay } from '@/utils/teamClient';
+import type { ProviderType } from '@hairconnekt/types';
 
 type TabType = 'upcoming' | 'completed' | 'cancelled';
 
@@ -137,6 +139,12 @@ export default function AppointmentsList() {
       
     const badge = getBadgeProps(item.status);
 
+    // Team bookings surface the resolved member, or the "assigned by the salon" placeholder.
+    const staffDisplay = bookingStaffDisplay({
+      staff: item.staff ?? null,
+      provider: provider.providerType ? { providerType: provider.providerType as ProviderType } : null,
+    });
+
     return (
       <TouchableOpacity 
         style={[styles.card, { borderLeftColor: getBorderColor(item.status) }]}
@@ -157,6 +165,16 @@ export default function AppointmentsList() {
             <Text style={styles.statusBadgeText}>{badge.text}</Text>
           </View>
         </View>
+
+        {/* ROW 1.5: Assigned team member (team bookings only) */}
+        {staffDisplay.kind !== 'none' && (
+          <View style={styles.staffRow}>
+            <Feather name="users" size={fontSizes.sm} color={colors.textSecondary} />
+            <Text style={styles.staffText}>
+              {staffDisplay.kind === 'name' ? staffDisplay.name : t('teamClientAssignedToSalon')}
+            </Text>
+          </View>
+        )}
 
         {/* ROW 2: Service Chip + Price */}
         <View style={styles.serviceRow}>
@@ -321,6 +339,8 @@ const styles = StyleSheet.create({
     elevation: spacing.xxs,
   },
   cardHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: spacing.sm },
+  staffRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, marginBottom: spacing.sm },
+  staffText: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary },
   avatar: { width: spacing.xxl, height: spacing.xxl, borderRadius: borderRadius.lg, marginRight: spacing.sm },
   avatarFallback: { backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center' },
   providerName: { flex: 1, fontFamily: fonts.bodyBold, fontSize: fontSizes.lg, color: colors.textPrimary },

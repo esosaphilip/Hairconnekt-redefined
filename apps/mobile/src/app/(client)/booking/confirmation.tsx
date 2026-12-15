@@ -7,7 +7,9 @@ import { useLanguage } from '@/contexts/LanguageContext';
 import { formatAmount } from '@/utils/format';
 import { apiJson } from '@/services/apiClient';
 import { GermanErrorBanner } from '@/components/GermanErrorBanner';
+import { bookingStaffDisplay } from '@/utils/teamClient';
 import { debugError } from '@/utils/logger';
+import type { ProviderType } from '@hairconnekt/types';
 
 const DEFAULT_AVATAR = require('../../../assets/avatar-placeholder.jpg');
 
@@ -20,6 +22,7 @@ type BookingConfirmationService = {
 type BookingConfirmationProvider = {
   businessName?: string;
   userId?: string;
+  providerType?: string;
   user?: {
     id?: string;
     firstName?: string;
@@ -29,6 +32,12 @@ type BookingConfirmationProvider = {
   };
 };
 
+type BookingConfirmationStaff = {
+  id: string;
+  displayName: string | null;
+  avatarUrl: string | null;
+};
+
 type BookingConfirmationPayload = {
   bookingNumber?: string;
   provider?: BookingConfirmationProvider;
@@ -36,6 +45,7 @@ type BookingConfirmationPayload = {
   scheduledDate?: string;
   scheduledTime?: string;
   totalPrice?: number;
+  staff?: BookingConfirmationStaff | null;
 };
 
 type ConversationCreateResponse = {
@@ -89,6 +99,13 @@ export default function BookingConfirmation() {
   const dateStr = booking?.scheduledDate || new Date().toISOString().split('T')[0];
   const timeStr = booking?.scheduledTime || '12:00';
   const totalPrice = booking?.totalPrice || 0;
+
+  // Screen 22 — the assigned team member, or the "assigned by the salon" placeholder.
+  const staffDisplay = bookingStaffDisplay({
+    staff: booking?.staff ?? null,
+    provider: provider?.providerType ? { providerType: provider.providerType as ProviderType } : null,
+  });
+  const staffInitial = staffDisplay.kind === 'name' ? staffDisplay.name.trim().charAt(0).toUpperCase() : '';
 
   const openChat = async () => {
     const recipientUserId = provider?.userId || provider?.user?.id;
@@ -168,6 +185,22 @@ export default function BookingConfirmation() {
               <Text style={styles.infoValue}>{timeStr}{t('timeSuffix')}</Text>
             </View>
           </View>
+          
+          {staffDisplay.kind !== 'none' && (
+            <View style={styles.infoRow}>
+              <Text style={styles.infoLabel}>{t('teamClientTeamMemberLabel')}</Text>
+              {staffDisplay.kind === 'name' ? (
+                <View style={styles.staffValue}>
+                  <View style={styles.staffAvatar}>
+                    <Text style={styles.staffAvatarInitial}>{staffInitial || '?'}</Text>
+                  </View>
+                  <Text style={styles.staffName}>{staffDisplay.name}</Text>
+                </View>
+              ) : (
+                <Text style={styles.infoValue}>{t('teamClientAssignedToSalon')}</Text>
+              )}
+            </View>
+          )}
           
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>{t('appointmentsDuration')}</Text>
@@ -280,6 +313,11 @@ const styles = StyleSheet.create({
   infoRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: spacing.md },
   infoLabel: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textSecondary, flex: 1 },
   infoValue: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textPrimary, flex: 1, textAlign: 'right' },
+
+  staffValue: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: spacing.xs },
+  staffAvatar: { width: spacing.lg, height: spacing.lg, borderRadius: borderRadius.full, backgroundColor: colors.tealLight, justifyContent: 'center', alignItems: 'center' },
+  staffAvatarInitial: { fontFamily: fonts.heading, fontSize: fontSizes.xs, color: colors.teal },
+  staffName: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textPrimary },
   
   totalLabel: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.textPrimary },
   totalValue: { fontFamily: fonts.bodyBold, fontSize: fontSizes.lg, color: colors.primary },

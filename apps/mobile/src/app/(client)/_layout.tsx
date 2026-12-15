@@ -120,6 +120,7 @@ export default function ClientLayout() {
         <Tabs.Screen name="chat/[id]"                        options={{ href: null }} />
         <Tabs.Screen name="provider/[id]"                    options={{ href: null }} />
         <Tabs.Screen name="booking/services"                 options={{ href: null }} />
+        <Tabs.Screen name="booking/staff"                    options={{ href: null }} />
         <Tabs.Screen name="booking/datetime"                 options={{ href: null }} />
         <Tabs.Screen name="booking/details"                  options={{ href: null }} />
         <Tabs.Screen name="booking/confirmation"             options={{ href: null }} />

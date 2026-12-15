@@ -9,6 +9,12 @@ import { canOfferHomeVisit } from '../../../utils/home-visit';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { formatAmount } from '@/utils/format';
 import { ApiError, apiJson } from '@/services/apiClient';
+import { createBooking } from '@/services/teamService';
+import { parseTeamError } from '@/utils/teamErrors';
+import { mapSlotAlternatives, type SlotAlternativeOption } from '@/utils/teamClient';
+import { formatShortDate } from '@/utils/teamFormat';
+import type { CreateBookingInput } from '@/types/team';
+import { SlotTakenSheet } from '@/components/team/client/SlotTakenSheet';
 import { tokenStorage } from '@/utils/token-storage';
 
 type SavedAddress = {
@@ -38,29 +44,11 @@ type ProviderService = {
 type ProviderResponse = ProviderProfile | { data?: ProviderProfile | null };
 type ProviderServicesResponse = ProviderService[] | { data?: ProviderService[] | null };
 
-type BookingResult = {
-  id: string;
-  bookingNumber?: string;
-};
-
-type BookingCreateResponse =
-  | BookingResult
-  | {
-      booking?: BookingResult | null;
-      data?: BookingResult | { booking?: BookingResult | null } | null;
-    };
-
 const normalizeParam = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? value[0] ?? '' : value ?? '';
 
 const isProviderProfile = (value: unknown): value is ProviderProfile =>
   typeof value === 'object' && value !== null;
-
-const isBookingResult = (value: unknown): value is BookingResult =>
-  typeof value === 'object' &&
-  value !== null &&
-  'id' in value &&
-  typeof value.id === 'string';
 
 const extractProvider = (payload: ProviderResponse): ProviderProfile | null => {
   if ('data' in payload) {
@@ -72,28 +60,10 @@ const extractProvider = (payload: ProviderResponse): ProviderProfile | null => {
 const extractServices = (payload: ProviderServicesResponse): ProviderService[] =>
   Array.isArray(payload) ? payload : payload.data ?? [];
 
-const extractBookingResult = (
-  payload: BookingCreateResponse,
-): BookingResult | null => {
-  if ('booking' in payload && payload.booking) {
-    return payload.booking;
-  }
-  if ('data' in payload) {
-    const data = payload.data;
-    if (!data) {
-      return null;
-    }
-    if ('booking' in data && data.booking) {
-      return data.booking;
-    }
-    return isBookingResult(data) ? data : null;
-  }
-  return isBookingResult(payload) ? payload : null;
-};
-
 export default function BookingDetails() {
   const router = useRouter();
-  const { providerId, selectedServiceIds, totalPrice, date, time } = useLocalSearchParams();
+  const { providerId, selectedServiceIds, totalPrice, date, time, teamMode, staffId, staffName, totalSteps } =
+    useLocalSearchParams();
   const { t, lang } = useLanguage();
 
   const providerIdValue = normalizeParam(providerId);
@@ -101,6 +71,13 @@ export default function BookingDetails() {
   const dateValue = normalizeParam(date);
   const timeValue = normalizeParam(time);
   const totalPriceValue = normalizeParam(totalPrice);
+  const teamModeValue = normalizeParam(teamMode) === '1';
+  const staffIdValue = normalizeParam(staffId);
+  const staffNameValue = normalizeParam(staffName);
+  const totalStepsValue = Number(normalizeParam(totalSteps)) || 4;
+  // Classic flow and the team skip-step flow both have 4 steps; the full team flow has 5.
+  const detailsStepNumber = totalStepsValue >= 5 ? 4 : 3;
+  const takenDateLabel = formatShortDate(dateValue, lang);
   
   const [ids, setIds] = useState<string[]>([]);
   const [isMobile, setIsMobile] = useState(false);
@@ -113,6 +90,8 @@ export default function BookingDetails() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorVisible, setErrorVisible] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  // Screen 21 — set when a 409 carries `alternatives` for the team flow.
+  const [slotTaken, setSlotTaken] = useState<{ alternatives: SlotAlternativeOption[] } | null>(null);
 
   // Mobile address state
   const [hasLoadedAddresses, setHasLoadedAddresses] = useState(false);
@@ -313,15 +292,7 @@ export default function BookingDetails() {
         }
       }
 
-      const bookingData: {
-        providerId: string;
-        serviceIds: string[];
-        scheduledDate: string;
-        scheduledTime: string;
-        isMobile: boolean;
-        clientNotes?: string;
-        addressId?: string;
-      } = {
+      const bookingData: CreateBookingInput = {
         providerId: providerIdValue,
         serviceIds: ids,
         scheduledDate: dateValue,
@@ -334,19 +305,13 @@ export default function BookingDetails() {
         bookingData.addressId = resolvedAddressId;
       }
 
-      const payload = await apiJson<BookingCreateResponse>('/bookings', {
-        auth: true,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(bookingData),
-      });
-
-      const bookingResult = extractBookingResult(payload);
-      if (!bookingResult) {
-        throw new ApiError('Booking response invalid', 500, payload);
+      // Team flow: carry the chosen person (and the single person in the skip case).
+      // "Keine Präferenz" never sends a staffId.
+      if (teamModeValue && staffIdValue) {
+        bookingData.staffId = staffIdValue;
       }
+
+      const bookingResult = await createBooking(bookingData);
       
       router.replace({ 
         pathname: '/(client)/booking/confirmation', 
@@ -367,7 +332,16 @@ export default function BookingDetails() {
         router.replace(`/(auth)/login?returnTo=${encodeURIComponent(destination)}` as any);
         return;
       }
-      if (status === 409) {
+      // Screen 21 — a team 409 carrying `alternatives` opens the "slot taken" sheet.
+      const teamError = parseTeamError(error);
+      const alternatives = mapSlotAlternatives(teamError.alternatives, lang);
+      if (
+        (teamError.code === 'SLOT_TAKEN' || teamError.code === 'STAFF_NOT_AVAILABLE') &&
+        alternatives.length > 0
+      ) {
+        setErrorVisible(false);
+        setSlotTaken({ alternatives });
+      } else if (status === 409) {
         setErrorMessage(t('bookingSlotTaken'));
       } else if (status === 400) {
         const backendMessage =
@@ -392,6 +366,28 @@ export default function BookingDetails() {
     }
   };
 
+  // Screen 21: re-enter the details step with the chosen alternative (same person).
+  const handleSelectAlternative = (option: SlotAlternativeOption) => {
+    setSlotTaken(null);
+    const params = new URLSearchParams();
+    if (providerIdValue) params.set('providerId', providerIdValue);
+    if (selectedServiceIdsValue) params.set('selectedServiceIds', selectedServiceIdsValue);
+    if (totalPriceValue) params.set('totalPrice', totalPriceValue);
+    params.set('date', option.date);
+    params.set('time', option.time);
+    if (teamModeValue) params.set('teamMode', '1');
+    if (staffIdValue) params.set('staffId', staffIdValue);
+    if (staffNameValue) params.set('staffName', staffNameValue);
+    params.set('totalSteps', String(totalStepsValue));
+    router.replace(`/(client)/booking/details?${params.toString()}` as any);
+  };
+
+  // Screen 21: "Andere Zeit wählen" returns to the date & time step.
+  const handleChooseOtherTime = () => {
+    setSlotTaken(null);
+    router.back();
+  };
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.topBar}>
@@ -405,16 +401,20 @@ export default function BookingDetails() {
         </TouchableOpacity>
         <View>
           <Text style={styles.headerTitle}>{t('bookingDetails')}</Text>
-          <Text style={styles.headerSubtitle}>{t('bookingStep')} 3 {t('bookingOf')} 4</Text>
+          <Text style={styles.headerSubtitle}>
+            {t('bookingStep')} {detailsStepNumber} {t('bookingOf')} {totalStepsValue}
+          </Text>
         </View>
       </View>
       
-      {/* 4 Segment Step Indicator */}
+      {/* Segment Step Indicator */}
       <View style={styles.stepContainer}>
-        <View style={[styles.stepBar, styles.stepActive]} />
-        <View style={[styles.stepBar, styles.stepActive]} />
-        <View style={[styles.stepBar, styles.stepActive]} />
-        <View style={styles.stepBar} />
+        {Array.from({ length: totalStepsValue }).map((_, index) => (
+          <View
+            key={index}
+            style={[styles.stepBar, index < detailsStepNumber ? styles.stepActive : null]}
+          />
+        ))}
       </View>
 
       <GermanErrorBanner visible={errorVisible} message={errorMessage} />
@@ -707,6 +707,16 @@ export default function BookingDetails() {
           </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
+
+      <SlotTakenSheet
+        visible={slotTaken !== null}
+        alternatives={slotTaken?.alternatives ?? []}
+        dateLabel={takenDateLabel}
+        time={timeValue}
+        staffName={staffIdValue ? staffNameValue : null}
+        onSelect={handleSelectAlternative}
+        onChooseOtherTime={handleChooseOtherTime}
+      />
     </SafeAreaView>
   );
 }

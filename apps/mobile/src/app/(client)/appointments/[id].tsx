@@ -14,6 +14,8 @@ import { tokenStorage } from '../../../utils/token-storage';
 import { API } from '../../../utils/api';
 import { getBookingLocation } from '@/utils/bookingLocation';
 import { openDirections } from '@/utils/openDirections';
+import { bookingStaffDisplay } from '@/utils/teamClient';
+import type { ProviderType } from '@hairconnekt/types';
 
 export default function AppointmentDetails() {
   const router = useRouter();
@@ -144,6 +146,12 @@ export default function AppointmentDetails() {
     tNote: t('bookingLocationAfterAccepting'),
     tNotProvided: t('bookingLocationNoAddress'),
     tAtYourAddress: t('bookingLocationMobileAtClient'),
+  });
+
+  // Team bookings surface the resolved member, or the "assigned by the salon" placeholder.
+  const staffDisplay = bookingStaffDisplay({
+    staff: booking.staff ?? null,
+    provider: provider.providerType ? { providerType: provider.providerType as ProviderType } : null,
   });
 
   const openChat = async (providerUserId: string) => {
@@ -295,6 +303,15 @@ export default function AppointmentDetails() {
             <Text style={styles.infoLabel}>{t('bookingServices')}</Text>
             <Text style={styles.infoValue}>{booking.services?.map((s: any) => s.name).join(', ')}</Text>
           </View>
+          
+          {staffDisplay.kind !== 'none' && (
+            <View style={styles.infoRow}>
+              <Text style={styles.infoLabel}>{t('teamClientTeamMemberLabel')}</Text>
+              <Text style={styles.infoValue}>
+                {staffDisplay.kind === 'name' ? staffDisplay.name : t('teamClientAssignedToSalon')}
+              </Text>
+            </View>
+          )}
           
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>{t('appointmentsDate')}</Text>
