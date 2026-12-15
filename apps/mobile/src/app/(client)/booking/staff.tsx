@@ -8,7 +8,7 @@ import { mapHttpError } from '../../../utils/error-messages';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { ApiError } from '@/services/apiClient';
 import { listPublicStaff } from '@/services/teamService';
-import { buildStepPlan, stepCounterFor, resolveBookingStaffId } from '@/utils/teamClient';
+import { buildStepPlan, buildBookingStepPath, stepCounterFor, reconcileStaffPick, resolveBookingStaffId } from '@/utils/teamClient';
 import { formatAbsenceRange } from '@/utils/teamFormat';
 import type { PublicStaffListItem } from '@/types/team';
 
@@ -52,6 +52,8 @@ export default function ClientBookingStaff() {
   const [errorVisible, setErrorVisible] = useState(false);
   const [staff, setStaff] = useState<PublicStaffListItem[]>([]);
   const [pickedStaffId, setPickedStaffId] = useState<string | null>(null);
+  // A successful load with nobody offering the services shows screen 18, exactly like the route flag.
+  const [emptyOffers, setEmptyOffers] = useState(false);
 
   const serviceIds = useMemo(
     () => selectedServiceIdsValue.split(',').map((id) => id.trim()).filter(Boolean),
@@ -71,6 +73,9 @@ export default function ClientBookingStaff() {
         const list = await listPublicStaff(providerIdValue, { serviceIds });
         if (!active) return;
         setStaff(list);
+        // A person who no longer offers the services must not stay picked.
+        setPickedStaffId((previous) => reconcileStaffPick(previous, list));
+        setEmptyOffers(list.length === 0);
 
         // Defensive: with a single offering person the person step is skipped entirely.
         const plan = buildStepPlan({ teamMode: true, offeringStaffIds: list.map((s) => s.id) });
@@ -93,9 +98,10 @@ export default function ClientBookingStaff() {
       } catch (error) {
         if (!active) return;
         const status = error instanceof ApiError ? error.status : undefined;
-        setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
+        setErrorMessage(mapHttpError(status, undefined, lang));
         setErrorVisible(true);
         setStaff([]);
+        setEmptyOffers(false);
       } finally {
         if (active) setIsLoading(false);
       }
@@ -142,11 +148,16 @@ export default function ClientBookingStaff() {
     });
   };
 
+  // The booking screens are tab routes, so back() leaves the flow — go to the services step explicitly.
+  const goToServices = () => {
+    router.push(buildBookingStepPath('services', { providerId: providerIdValue }) as any);
+  };
+
   const renderHeader = () => (
     <View style={styles.header}>
       <TouchableOpacity
         style={styles.backButton}
-        onPress={() => router.back()}
+        onPress={goToServices}
         accessibilityRole="button"
         accessibilityLabel={t('back')}
       >
@@ -170,7 +181,7 @@ export default function ClientBookingStaff() {
   );
 
   // ─── Screen 18 — nobody offers the combination ───────────────────────────
-  if (noneOffersValue) {
+  if (noneOffersValue || emptyOffers) {
     return (
       <SafeAreaView style={styles.safeContainer}>
         {renderHeader()}
@@ -188,7 +199,7 @@ export default function ClientBookingStaff() {
         <View style={styles.footer}>
           <TouchableOpacity
             style={styles.primaryButton}
-            onPress={() => router.back()}
+            onPress={goToServices}
             accessibilityRole="button"
           >
             <Text style={styles.primaryButtonText}>{t('teamClientChangeServices')}</Text>

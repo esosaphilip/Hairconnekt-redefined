@@ -8,6 +8,8 @@ import {
   createBookingStaffField,
   bookingStaffDisplay,
   buildBookingDetailsPath,
+  buildBookingStepPath,
+  reconcileStaffPick,
   mapSlotAlternatives,
   shouldShowNextFreeDay,
   TEAM_PROVIDER_TYPES,
@@ -312,6 +314,96 @@ describe('T27 buildBookingDetailsPath', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 6c. Explicit step paths (the booking screens are tab routes → back() leaves the flow)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T27 buildBookingStepPath', () => {
+  it('builds the services step with the provider only', () => {
+    expect(buildBookingStepPath('services', { providerId: 'p1' })).toBe(
+      '/(client)/booking/services?providerId=p1',
+    );
+  });
+
+  it('builds the staff step with the team context (services, price, step count)', () => {
+    const path = buildBookingStepPath('staff', {
+      providerId: 'p1',
+      selectedServiceIds: 's1,s2',
+      totalPrice: '80.00',
+      totalSteps: 5,
+      serviceNames: 'Cut, Colour',
+      totalDuration: '90',
+      noneOffers: false,
+    });
+    expect(path).toBe(
+      '/(client)/booking/staff?providerId=p1&selectedServiceIds=s1%2Cs2&totalPrice=80.00&totalSteps=5&serviceNames=Cut%2C+Colour&totalDuration=90&noneOffers=0',
+    );
+  });
+
+  it('builds the datetime step with the team params and the chosen person', () => {
+    const path = buildBookingStepPath('datetime', {
+      providerId: 'p1',
+      selectedServiceIds: 's1',
+      totalPrice: '40.00',
+      teamMode: true,
+      totalSteps: 5,
+      staffId: 'st-1',
+      staffName: 'Amaka',
+    });
+    expect(path).toContain('/(client)/booking/datetime?');
+    expect(path).toContain('teamMode=1');
+    expect(path).toContain('staffId=st-1');
+    expect(path).toContain('staffName=Amaka');
+    expect(path).toContain('totalSteps=5');
+  });
+
+  it('marks the none-offers staff step when asked', () => {
+    const path = buildBookingStepPath('staff', { providerId: 'p1', noneOffers: true, totalSteps: 5 });
+    expect(path).toContain('noneOffers=1');
+  });
+
+  it('omits every empty optional (datetime with the provider only)', () => {
+    expect(buildBookingStepPath('datetime', { providerId: 'p1' })).toBe(
+      '/(client)/booking/datetime?providerId=p1',
+    );
+  });
+
+  it('buildBookingDetailsPath is the details step of the same builder', () => {
+    const input = {
+      providerId: 'p1',
+      selectedServiceIds: 's1',
+      totalPrice: '80.00',
+      date: '2026-12-18',
+      time: '11:30',
+      teamMode: true,
+      staffId: 'st-1',
+      staffName: 'Amaka',
+      totalSteps: 5,
+    };
+    expect(buildBookingDetailsPath(input)).toBe(buildBookingStepPath('details', input));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6d. Staff pick reconciliation after a fresh list load
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T27 reconcileStaffPick', () => {
+  it('keeps the picked person while they are still in the list', () => {
+    expect(reconcileStaffPick('st-1', [{ id: 'st-1' }, { id: 'st-2' }])).toBe('st-1');
+  });
+
+  it('resets to "Keine Präferenz" (null) when the picked person is gone', () => {
+    expect(reconcileStaffPick('st-1', [{ id: 'st-2' }])).toBeNull();
+  });
+
+  it('keeps "Keine Präferenz" (null) as null', () => {
+    expect(reconcileStaffPick(null, [{ id: 'st-1' }])).toBeNull();
+  });
+
+  it('resets when the list is empty', () => {
+    expect(reconcileStaffPick('st-1', [])).toBeNull();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 7. Alternatives mapping (SLOT_TAKEN / STAFF_NOT_AVAILABLE)
 // ─────────────────────────────────────────────────────────────────────────────
 describe('T27 mapSlotAlternatives', () => {
@@ -403,6 +495,7 @@ describe('T27 teamClient translations', () => {
     'teamClientAssignedToSalon',
     'teamClientTeamMemberLabel',
     'teamClientNotAvailable',
+    'teamClientNoTeamAvailable',
   ] as const;
 
   it('defines every M3 client key with a German and an English string', () => {
@@ -428,6 +521,12 @@ describe('T27 teamClient translations', () => {
       'Teammitglied – wird vom Salon zugeteilt',
     );
     expect(TEAM_CLIENT_TRANSLATIONS.teamClientNextFreeDay.de).toBe('Zum nächsten freien Tag');
+    expect(TEAM_CLIENT_TRANSLATIONS.teamClientNoTeamAvailable.de).toBe(
+      'Gerade ist kein Teammitglied online buchbar.',
+    );
+    expect(TEAM_CLIENT_TRANSLATIONS.teamClientNoTeamAvailable.en).toBe(
+      'No team member can be booked online right now.',
+    );
   });
 
   it('does not overlap with the base dictionary or the owner dictionaries', () => {

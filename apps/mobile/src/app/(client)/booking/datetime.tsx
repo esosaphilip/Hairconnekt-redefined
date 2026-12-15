@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, SafeAreaView, ScrollView, ActivityIndicator } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
@@ -8,7 +8,7 @@ import { mapHttpError } from '../../../utils/error-messages';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { ApiError } from '@/services/apiClient';
 import { getSlots } from '@/services/teamService';
-import { shouldShowNextFreeDay } from '@/utils/teamClient';
+import { buildBookingStepPath, shouldShowNextFreeDay } from '@/utils/teamClient';
 
 type BookingSlot = {
   time?: string | null;
@@ -95,6 +95,8 @@ export default function ClientBookingDateTime() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [errorVisible, setErrorVisible] = useState(false);
+  // Only the latest slots request may set slots, nextAvailableDate, the error state and loading.
+  const slotsRequestIdRef = useRef(0);
 
   const serviceIds = useMemo(
     () => selectedServiceIdsValue.split(',').map((id) => id.trim()).filter(Boolean),
@@ -178,7 +180,13 @@ export default function ClientBookingDateTime() {
     }
   }, [selectedDate, providerIdValue]);
 
+  // Greyed "no free starts" days belong to the current scope (services + person), so switch scope clears them.
+  useEffect(() => {
+    setEmptyDays(new Set());
+  }, [selectedServiceIdsValue, staffIdValue]);
+
   const fetchSlots = async (dateStr: string) => {
+    const requestId = ++slotsRequestIdRef.current;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const requested = new Date(dateStr);
@@ -196,6 +204,7 @@ export default function ClientBookingDateTime() {
       setErrorVisible(false);
       setSelectedTime('');
       const payload = await getSlots(providerIdValue, dateStr, slotsOptions);
+      if (requestId !== slotsRequestIdRef.current) return;
       const raw = extractSlots(payload);
       setSlots(raw);
       setNextAvailableDate(payload.nextAvailableDate ?? null);
@@ -209,13 +218,14 @@ export default function ClientBookingDateTime() {
         return updated;
       });
     } catch (error) {
+      if (requestId !== slotsRequestIdRef.current) return;
       const status = error instanceof ApiError ? error.status : undefined;
       setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
       setErrorVisible(true);
       setSlots([]);
       setNextAvailableDate(null);
     } finally {
-      setIsLoading(false);
+      if (requestId === slotsRequestIdRef.current) setIsLoading(false);
     }
   };
 
@@ -276,6 +286,30 @@ export default function ClientBookingDateTime() {
     setSelectedDate(nextAvailableDate);
   };
 
+  // The booking screens are tab routes, so back() leaves the flow — go to the previous step explicitly.
+  const goToStaffStep = () => {
+    router.push(
+      buildBookingStepPath('staff', {
+        providerId: providerIdValue,
+        selectedServiceIds: selectedServiceIdsValue,
+        totalPrice: totalPriceValue,
+        totalSteps: stepTotal,
+        serviceNames: serviceNamesValue,
+        totalDuration: totalDurationValue,
+        noneOffers: false,
+      }) as any,
+    );
+  };
+
+  const goToPreviousStep = () => {
+    // In the full team flow the previous step is the person step; otherwise it is the services step.
+    if (teamModeValue && stepTotal >= 5) {
+      goToStaffStep();
+      return;
+    }
+    router.push(buildBookingStepPath('services', { providerId: providerIdValue }) as any);
+  };
+
   const renderCalendarDays = () => {
     const blanks: CalendarCell[] = [];
     for (let i = 0; i < firstDay; i++) {
@@ -333,7 +367,7 @@ export default function ClientBookingDateTime() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.back()}
+          onPress={goToPreviousStep}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >
@@ -382,7 +416,7 @@ export default function ClientBookingDateTime() {
             </Text>
             <TouchableOpacity
               style={styles.personChange}
-              onPress={() => router.back()}
+              onPress={goToStaffStep}
               accessibilityRole="button"
               accessibilityLabel={t('teamClientChange')}
             >

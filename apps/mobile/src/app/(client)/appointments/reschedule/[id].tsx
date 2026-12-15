@@ -86,8 +86,12 @@ export default function RescheduleAppointment() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorVisible, setErrorVisible] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
-  // Screen 21 — set when a 409 carries `alternatives`.
-  const [slotTaken, setSlotTaken] = useState<{ alternatives: SlotAlternativeOption[] } | null>(null);
+  // Screen 21 — set when a 409 carries `alternatives`; keeps the rejected date/time for the sheet.
+  const [slotTaken, setSlotTaken] = useState<{
+    alternatives: SlotAlternativeOption[];
+    date: string;
+    time: string;
+  } | null>(null);
 
   // Calendar Helpers
   const daysInMonth = (year: number, month: number) => new Date(year, month + 1, 0).getDate();
@@ -241,7 +245,8 @@ export default function RescheduleAppointment() {
         (teamError.code === 'SLOT_TAKEN' || teamError.code === 'STAFF_NOT_AVAILABLE') &&
         alternatives.length > 0
       ) {
-        setSlotTaken({ alternatives });
+        // Remember the rejected date/time so the sheet shows the right slot after an alternative retry.
+        setSlotTaken({ alternatives, date, time: cleanTime });
         return;
       }
       if (error instanceof ApiError && error.status === 409) {
@@ -505,8 +510,8 @@ export default function RescheduleAppointment() {
       <SlotTakenSheet
         visible={slotTaken !== null}
         alternatives={slotTaken?.alternatives ?? []}
-        dateLabel={formatShortDate(selectedDate, lang)}
-        time={selectedTime}
+        dateLabel={slotTaken ? formatShortDate(slotTaken.date, lang) : ''}
+        time={slotTaken?.time ?? ''}
         staffName={booking?.staff?.displayName ?? null}
         onSelect={handleSelectAlternative}
         onChooseOtherTime={handleChooseOtherTime}

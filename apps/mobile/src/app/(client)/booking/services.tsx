@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, SafeAreaView, SectionList, ActivityIndicator } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
@@ -51,8 +51,13 @@ export default function ClientBookingServices() {
   // salon down the classic flow (HAI-34). A failed read falls back to classic (loaded anyway).
   const [isModeLoaded, setIsModeLoaded] = useState(false);
   const [isRouting, setIsRouting] = useState(false);
+  // A provider switch invalidates the previous mode read — only the latest one may set the mode.
+  const modeRequestIdRef = useRef(0);
 
   useEffect(() => {
+    // A new provider resets the mode, so "Weiter" waits for the fresh read of THIS provider.
+    setTeamMode(false);
+    setIsModeLoaded(false);
     if (providerIdValue) {
       void fetchServices();
       void fetchProviderMode();
@@ -64,17 +69,20 @@ export default function ClientBookingServices() {
 
   // Spec 1.0.7 §2 rule 8 — the person step only exists when the public profile says `teamMode`.
   const fetchProviderMode = async () => {
+    const requestId = ++modeRequestIdRef.current;
     try {
       const profile = await apiJson<{ teamMode?: boolean }>(`/providers/${providerIdValue}`, {
         auth: false,
         retryCount: 1,
       });
+      if (requestId !== modeRequestIdRef.current) return;
       setTeamMode(Boolean(profile?.teamMode));
     } catch {
       // A failed profile read must never block booking — fall back to the classic flow.
+      if (requestId !== modeRequestIdRef.current) return;
       setTeamMode(false);
     } finally {
-      setIsModeLoaded(true);
+      if (requestId === modeRequestIdRef.current) setIsModeLoaded(true);
     }
   };
 
@@ -215,7 +223,7 @@ export default function ClientBookingServices() {
       });
     } catch (error) {
       const status = error instanceof ApiError ? error.status : undefined;
-      setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
+      setErrorMessage(mapHttpError(status, undefined, lang));
       setErrorVisible(true);
     } finally {
       setIsRouting(false);
@@ -259,7 +267,7 @@ export default function ClientBookingServices() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.back()}
+          onPress={() => router.push(`/(client)/provider/${providerIdValue}` as any)}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

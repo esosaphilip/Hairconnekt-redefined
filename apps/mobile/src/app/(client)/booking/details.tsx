@@ -11,7 +11,7 @@ import { formatAmount } from '@/utils/format';
 import { ApiError, apiJson } from '@/services/apiClient';
 import { createBooking } from '@/services/teamService';
 import { parseTeamError } from '@/utils/teamErrors';
-import { buildBookingDetailsPath, mapSlotAlternatives, type SlotAlternativeOption } from '@/utils/teamClient';
+import { buildBookingDetailsPath, buildBookingStepPath, mapSlotAlternatives, type SlotAlternativeOption } from '@/utils/teamClient';
 import { formatShortDate } from '@/utils/teamFormat';
 import type { CreateBookingInput } from '@/types/team';
 import { SlotTakenSheet } from '@/components/team/client/SlotTakenSheet';
@@ -354,6 +354,7 @@ export default function BookingDetails() {
       ) {
         setErrorVisible(false);
         setSlotTaken({ alternatives });
+        return;
       } else if (status === 409) {
         setErrorMessage(t('bookingSlotTaken'));
       } else if (status === 400) {
@@ -396,17 +397,32 @@ export default function BookingDetails() {
     router.replace(destination as any);
   };
 
+  // The booking screens are tab routes, so back() leaves the flow — go to the date & time step explicitly.
+  const goToDateTimeStep = () => {
+    router.push(
+      buildBookingStepPath('datetime', {
+        providerId: providerIdValue,
+        selectedServiceIds: selectedServiceIdsValue,
+        totalPrice: totalPriceValue,
+        teamMode: teamModeValue,
+        totalSteps: totalStepsValue,
+        staffId: staffIdValue,
+        staffName: staffNameValue,
+      }) as any,
+    );
+  };
+
   // Screen 21: "Andere Zeit wählen" returns to the date & time step.
   const handleChooseOtherTime = () => {
     setSlotTaken(null);
-    router.back();
+    goToDateTimeStep();
   };
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.topBar}>
         <TouchableOpacity
-          onPress={() => router.back()}
+          onPress={goToDateTimeStep}
           style={styles.backButton}
           accessibilityRole="button"
           accessibilityLabel={t('back')}

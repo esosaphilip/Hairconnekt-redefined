@@ -10,6 +10,10 @@ export const TEAM_CLIENT_TRANSLATIONS = {
     de: 'Teammitglied – wird vom Salon zugeteilt',
     en: 'Team member – assigned by the salon',
   },
+  teamClientNoTeamAvailable: {
+    de: 'Gerade ist kein Teammitglied online buchbar.',
+    en: 'No team member can be booked online right now.',
+  },
 
   // Screen 17 — choose a person (step 2).
   teamClientChooseTitle: { de: 'Bei wem möchtest du buchen?', en: 'Who would you like to book with?' },

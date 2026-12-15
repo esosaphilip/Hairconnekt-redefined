@@ -432,32 +432,36 @@ export default function ProviderProfile() {
           )}
 
           {activeTab === 'team' && (
-            <View style={styles.teamList}>
-              {teamMembers.map((member, index) => {
-                const palette = TEAM_AVATAR_PALETTE[index % TEAM_AVATAR_PALETTE.length];
-                return (
-                  <View key={member.id} style={styles.teamCard}>
-                    <View style={[styles.teamAvatar, { backgroundColor: palette.bg }]}>
-                      <Text style={[styles.teamAvatarText, { color: palette.fg }]}>{initialOf(member.displayName)}</Text>
-                    </View>
-                    <View style={styles.teamInfo}>
-                      <Text style={styles.teamName} numberOfLines={1}>{member.displayName}</Text>
-                      {member.serviceNames && member.serviceNames.length > 0 && (
-                        <Text style={styles.teamServices} numberOfLines={2}>{member.serviceNames.join(', ')}</Text>
+            teamMembers.length === 0 ? (
+              <Text style={styles.emptyText}>{t('teamClientNoTeamAvailable')}</Text>
+            ) : (
+              <View style={styles.teamList}>
+                {teamMembers.map((member, index) => {
+                  const palette = TEAM_AVATAR_PALETTE[index % TEAM_AVATAR_PALETTE.length];
+                  return (
+                    <View key={member.id} style={styles.teamCard}>
+                      <View style={[styles.teamAvatar, { backgroundColor: palette.bg }]}>
+                        <Text style={[styles.teamAvatarText, { color: palette.fg }]}>{initialOf(member.displayName)}</Text>
+                      </View>
+                      <View style={styles.teamInfo}>
+                        <Text style={styles.teamName} numberOfLines={1}>{member.displayName}</Text>
+                        {member.serviceNames && member.serviceNames.length > 0 && (
+                          <Text style={styles.teamServices} numberOfLines={2}>{member.serviceNames.join(', ')}</Text>
+                        )}
+                      </View>
+                      {member.absence && (
+                        <View style={styles.absenceBadge}>
+                          <Feather name="slash" size={fontSizes.xs} color={colors.warningIcon} />
+                          <Text style={styles.absenceBadgeText} numberOfLines={1}>
+                            {t('teamClientNotAvailable').replace('{range}', formatAbsenceRange(member.absence, lang))}
+                          </Text>
+                        </View>
                       )}
                     </View>
-                    {member.absence && (
-                      <View style={styles.absenceBadge}>
-                        <Feather name="slash" size={fontSizes.xs} color={colors.warningIcon} />
-                        <Text style={styles.absenceBadgeText} numberOfLines={1}>
-                          {t('teamClientNotAvailable').replace('{range}', formatAbsenceRange(member.absence, lang))}
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-                );
-              })}
-            </View>
+                  );
+                })}
+              </View>
+            )
           )}
 
           {activeTab === 'gallery' && (

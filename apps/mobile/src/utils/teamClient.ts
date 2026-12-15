@@ -180,12 +180,28 @@ export interface BookingDetailsPathInput {
   totalSteps?: number;
 }
 
+/** The booking stages that are reachable as their own route. */
+export type BookingStepRoute = 'services' | 'staff' | 'datetime' | 'details';
+
+export interface BookingStepPathInput extends BookingDetailsPathInput {
+  /** Comma-separated service names shown on the staff step. */
+  serviceNames?: string;
+  /** Total duration shown on the staff step. */
+  totalDuration?: string;
+  /** True when nobody in the team offers the services (staff step screen 18). */
+  noneOffers?: boolean;
+}
+
 /**
- * One builder for the `/booking/details` route, shared by the login redirect (both the
- * pre-flight and the 401/403 catch) and the "slot taken" alternative picker, so a guest who
- * logs in mid-flow keeps their chosen person (`teamMode` / `staffId` / `staffName` / `totalSteps`).
+ * One builder for every booking step route. The booking screens are registered as hidden
+ * tab screens, so `router.back()` leaves the flow — the back buttons must navigate to the
+ * previous step explicitly, keeping provider, services, price and every team param.
+ * Next-free-day params (`date` / `time`) are only ever used by the details step.
  */
-export function buildBookingDetailsPath(input: BookingDetailsPathInput): string {
+export function buildBookingStepPath(
+  step: BookingStepRoute,
+  input: BookingStepPathInput,
+): string {
   const params = new URLSearchParams();
   if (input.providerId) params.set('providerId', input.providerId);
   if (input.selectedServiceIds) params.set('selectedServiceIds', input.selectedServiceIds);
@@ -196,8 +212,32 @@ export function buildBookingDetailsPath(input: BookingDetailsPathInput): string 
   if (input.staffId) params.set('staffId', input.staffId);
   if (input.staffName) params.set('staffName', input.staffName);
   if (input.totalSteps) params.set('totalSteps', String(input.totalSteps));
+  if (input.serviceNames) params.set('serviceNames', input.serviceNames);
+  if (input.totalDuration) params.set('totalDuration', input.totalDuration);
+  if (step === 'staff') params.set('noneOffers', input.noneOffers ? '1' : '0');
   const query = params.toString();
-  return `/(client)/booking/details${query ? '?' + query : ''}`;
+  return `/(client)/booking/${step}${query ? '?' + query : ''}`;
+}
+
+/**
+ * The `/booking/details` route, shared by the login redirect (both the pre-flight and the
+ * 401/403 catch) and the "slot taken" alternative picker, so a guest who logs in mid-flow
+ * keeps their chosen person (`teamMode` / `staffId` / `staffName` / `totalSteps`).
+ */
+export function buildBookingDetailsPath(input: BookingDetailsPathInput): string {
+  return buildBookingStepPath('details', input);
+}
+
+/**
+ * Keeps the picked person only while they are still in the freshly loaded list; otherwise
+ * resets to "Keine Präferenz" (null), so a person who no longer offers the services is dropped.
+ */
+export function reconcileStaffPick(
+  pickedId: string | null,
+  list: { id: string }[],
+): string | null {
+  if (pickedId === null) return null;
+  return list.some((member) => member.id === pickedId) ? pickedId : null;
 }
 
 export interface SlotAlternativeOption {
