@@ -29,7 +29,9 @@ import {
   buildUpdateStaffPayload,
   emailCopyCase,
   fillTemplate,
+  hasErrors,
   isScheduleWithinSalonHours,
+  nextConsentOnEmailChange,
   validateStaffForm,
   weeklyHoursSummary,
   type StaffEditValues,
@@ -74,6 +76,7 @@ export default function OwnerTeamEditScreen() {
   const [member, setMember] = useState<Staff | null>(null);
   const [services, setServices] = useState<ProviderServiceLite[]>([]);
   const [salonSchedule, setSalonSchedule] = useState<StaffScheduleDay[]>([]);
+  const [hoursUnavailable, setHoursUnavailable] = useState(false);
 
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
@@ -109,13 +112,23 @@ export default function OwnerTeamEditScreen() {
     t('availabilityDaySat'),
   ];
 
+  const loadHours = useCallback(async () => {
+    try {
+      setHoursUnavailable(false);
+      const salon = await loadSalonSchedule();
+      setSalonSchedule(salon);
+    } catch {
+      // A failed hours load must not look like "salon closed" ([] days).
+      setHoursUnavailable(true);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     try {
       setErrorVisible(false);
-      const [staffList, serviceList, salon] = await Promise.all([
+      const [staffList, serviceList] = await Promise.all([
         listStaff(),
         loadProviderServices().catch(() => [] as ProviderServiceLite[]),
-        loadSalonSchedule().catch(() => [] as StaffScheduleDay[]),
       ]);
       const found = (Array.isArray(staffList) ? staffList : []).find((s) => s.id === id) ?? null;
       if (!found) {
@@ -126,7 +139,6 @@ export default function OwnerTeamEditScreen() {
       }
       setMember(found);
       setServices(serviceList);
-      setSalonSchedule(salon);
       setDisplayName(found.displayName);
       setEmail(found.email ?? '');
       setEmailConsent(false);
@@ -144,7 +156,8 @@ export default function OwnerTeamEditScreen() {
 
   useEffect(() => {
     load();
-  }, [load]);
+    loadHours();
+  }, [load, loadHours]);
 
   const salonDayOf = useCallback(
     (dayOfWeek: number) => salonSchedule.find((d) => d.dayOfWeek === dayOfWeek),
@@ -242,8 +255,6 @@ export default function OwnerTeamEditScreen() {
     [salonSchedule, lang],
   );
 
-  const hasErrors = useMemo(() => Object.keys(errors).length > 0, [errors]);
-
   const handleSave = async () => {
     if (!member) return;
     const values: StaffEditValues = {
@@ -262,8 +273,10 @@ export default function OwnerTeamEditScreen() {
       originalEmailStatus: member.emailStatus,
     });
     setErrors(nextErrors);
-    if (Object.keys(nextErrors).length > 0) return;
-    if (!hoursWithinSalon) {
+    if (hasErrors(nextErrors)) return;
+    // Without the salon hours we cannot validate them; the day rows are hidden,
+    // so the schedule is unchanged and no `schedule` is sent.
+    if (!hoursUnavailable && !hoursWithinSalon) {
       // Never fail silently: tell the owner why saving is blocked.
       setErrorMessage(t('teamHoursError'));
       setErrorVisible(true);
@@ -387,6 +400,7 @@ export default function OwnerTeamEditScreen() {
               value={email}
               onChangeText={(text) => {
                 setEmail(text);
+                setEmailConsent((prev) => nextConsentOnEmailChange(email, text, prev));
                 if (errors.email) setErrors((prev) => ({ ...prev, email: undefined }));
                 if (errors.emailConsent) setErrors((prev) => ({ ...prev, emailConsent: undefined }));
               }}
@@ -488,14 +502,22 @@ export default function OwnerTeamEditScreen() {
           <Text style={styles.sectionHint}>
             {fillTemplate(t('teamHoursHint'), { summary: salonSummary })}
           </Text>
-          {!hoursWithinSalon && (
+          {!hoursUnavailable && !hoursWithinSalon && (
             <View style={styles.errorRow}>
               <Feather name="alert-circle" size={fontSizes.md} color={colors.error} />
               <Text style={styles.errorText}>{t('teamHoursError')}</Text>
             </View>
           )}
 
-          {UI_DAY_ORDER.map((dayOfWeek) => {
+          {hoursUnavailable ? (
+            <GermanErrorBanner
+              visible
+              message={t('teamHoursUnavailable')}
+              actionLabel={t('appointmentsRetry')}
+              onAction={loadHours}
+            />
+          ) : (
+            UI_DAY_ORDER.map((dayOfWeek) => {
             const salonDay = salonDayOf(dayOfWeek);
             const salonOpen = Boolean(salonDay?.isOpen);
             const day = schedule.find((d) => d.dayOfWeek === dayOfWeek);
@@ -540,7 +562,8 @@ export default function OwnerTeamEditScreen() {
                 )}
               </View>
             );
-          })}
+          })
+          )}
 
           <TouchableOpacity
             style={styles.absenceRow}
@@ -691,7 +714,7 @@ export default function OwnerTeamEditScreen() {
           label={t('teamSaveEdit')}
           onPress={handleSave}
           loading={submitting}
-          disabled={submitting || hasErrors}
+          disabled={submitting}
         />
       </View>
     </SafeAreaView>

@@ -179,6 +179,19 @@ export function requiresEmailConsent(cycle: EmailCopyCase): boolean {
   return cycle !== 'unchanged';
 }
 
+/**
+ * A consent tick belongs to one address: as soon as the trimmed e-mail text
+ * changes, the tick resets so a tick given for address A is never sent with B.
+ */
+export function nextConsentOnEmailChange(
+  prevEmail: string,
+  nextEmail: string,
+  consent: boolean,
+): boolean {
+  if (prevEmail.trim() !== nextEmail.trim()) return false;
+  return consent;
+}
+
 // ─── Screens 5/6: form validation ─────────────────────────────────────────────
 
 export interface StaffFormValues {
@@ -239,6 +252,14 @@ export function validateStaffForm(
   if (values.serviceIds.length === 0) errors.serviceIds = 'required';
 
   return errors;
+}
+
+/**
+ * True only when at least one error is actually set. `Object.keys` would count
+ * keys cleared to `undefined`, which wrongly keeps Save disabled.
+ */
+export function hasErrors(errors: StaffFormErrors): boolean {
+  return Object.values(errors).some((value) => value !== undefined);
 }
 
 // ─── Screens 5/6: payload building ────────────────────────────────────────────
@@ -326,6 +347,9 @@ export function buildUpdateStaffPayload(original: Staff, values: StaffEditValues
     });
     if (email.length > 0 && requiresEmailConsent(cycle) && values.emailConsent) {
       payload.emailConsent = true;
+      // Reactivation only crosses the wire inside `if (dto.email !== undefined)`,
+      // so resend the (unchanged) existing address alongside the consent.
+      if (cycle === 'reactivate') payload.email = email;
     }
   }
 

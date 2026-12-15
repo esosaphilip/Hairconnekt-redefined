@@ -1,6 +1,6 @@
 // apps/mobile/src/app/(provider)/team/new.tsx
 // 1.0.7 M1 — Owner team. Screen 5: add a team member (incl. "Mich selbst hinzufügen").
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -23,6 +23,8 @@ import { parseTeamError } from '@/utils/teamErrors';
 import {
   buildCreateStaffPayload,
   validateStaffForm,
+  hasErrors,
+  nextConsentOnEmailChange,
   type StaffFormErrors,
 } from '@/utils/teamOwner';
 import {
@@ -46,22 +48,32 @@ export default function OwnerTeamNewScreen() {
 
   const [services, setServices] = useState<ProviderServiceLite[]>([]);
   const [salonSchedule, setSalonSchedule] = useState<StaffScheduleDay[]>([]);
+  const [hoursUnavailable, setHoursUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [errors, setErrors] = useState<StaffFormErrors>({});
   const [errorVisible, setErrorVisible] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
 
+  // Hours load separately so a failure never looks like "salon closed" ([] days).
+  const loadHours = useCallback(async () => {
+    try {
+      setHoursUnavailable(false);
+      const schedule = await loadSalonSchedule();
+      setSalonSchedule(schedule);
+    } catch {
+      setHoursUnavailable(true);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     try {
       setErrorVisible(false);
-      const [serviceList, schedule, firstName] = await Promise.all([
+      const [serviceList, firstName] = await Promise.all([
         loadProviderServices(),
-        loadSalonSchedule().catch(() => [] as StaffScheduleDay[]),
         isOwner ? loadOwnerFirstName() : Promise.resolve(''),
       ]);
       setServices(serviceList);
-      setSalonSchedule(schedule);
       if (isOwner && firstName) setDisplayName(firstName);
     } catch (err) {
       const parsed = parseTeamError(err);
@@ -74,12 +86,17 @@ export default function OwnerTeamNewScreen() {
 
   useEffect(() => {
     load();
-  }, [load]);
+    loadHours();
+  }, [load, loadHours]);
 
   const toggleService = (id: string) => {
+    const selecting = !selectedServiceIds.includes(id);
     setSelectedServiceIds((prev) =>
       prev.includes(id) ? prev.filter((svcId) => svcId !== id) : [...prev, id],
     );
+    if (selecting && errors.serviceIds) {
+      setErrors((prev) => ({ ...prev, serviceIds: undefined }));
+    }
   };
 
   const serviceMeta = (durationMin: number): string => {
@@ -93,8 +110,6 @@ export default function OwnerTeamNewScreen() {
 
   const showConsent = !isOwner && email.trim().length > 0;
 
-  const errorsPresent = useMemo(() => Object.keys(errors).length > 0, [errors]);
-
   const handleSave = async () => {
     const values = {
       displayName,
@@ -105,7 +120,7 @@ export default function OwnerTeamNewScreen() {
     };
     const nextErrors = validateStaffForm(values, { isNew: true, isOwner });
     setErrors(nextErrors);
-    if (Object.keys(nextErrors).length > 0) return;
+    if (hasErrors(nextErrors)) return;
 
     try {
       setSubmitting(true);
@@ -194,6 +209,7 @@ export default function OwnerTeamNewScreen() {
               value={email}
               onChangeText={(text) => {
                 setEmail(text);
+                setEmailConsent((prev) => nextConsentOnEmailChange(email, text, prev));
                 if (errors.email) setErrors((prev) => ({ ...prev, email: undefined }));
               }}
               keyboardType="email-address"
@@ -269,7 +285,16 @@ export default function OwnerTeamNewScreen() {
           })}
         </View>
 
-        <Text style={styles.hoursNote}>{t('teamHoursNote')}</Text>
+        {hoursUnavailable ? (
+          <GermanErrorBanner
+            visible
+            message={t('teamHoursUnavailable')}
+            actionLabel={t('appointmentsRetry')}
+            onAction={loadHours}
+          />
+        ) : (
+          <Text style={styles.hoursNote}>{t('teamHoursNote')}</Text>
+        )}
       </ScrollView>
 
       <View style={styles.footer}>
@@ -277,7 +302,7 @@ export default function OwnerTeamNewScreen() {
           label={t('teamSaveButton')}
           onPress={handleSave}
           loading={submitting}
-          disabled={submitting || errorsPresent}
+          disabled={submitting || hoursUnavailable}
         />
       </View>
     </SafeAreaView>

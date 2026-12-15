@@ -59,6 +59,7 @@ export default function OwnerTeamAbsenceScreen() {
   const [conflicts, setConflicts] = useState<StaffBookingSummary[]>([]);
   const [conflictsSeen, setConflictsSeen] = useState(false);
   const [rangeError, setRangeError] = useState(false);
+  const [listError, setListError] = useState(false);
   const [errorVisible, setErrorVisible] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
 
@@ -69,13 +70,12 @@ export default function OwnerTeamAbsenceScreen() {
 
   const load = useCallback(async () => {
     try {
-      setErrorVisible(false);
+      setListError(false);
       const list = await listStaff();
       setStaff(Array.isArray(list) ? list : []);
-    } catch (err) {
-      const parsed = parseTeamError(err);
-      setErrorMessage(parsed.message);
-      setErrorVisible(true);
+    } catch {
+      // A failed list load is its own, retryable error — never a save error.
+      setListError(true);
     } finally {
       setLoading(false);
     }
@@ -121,16 +121,23 @@ export default function OwnerTeamAbsenceScreen() {
     }
     setRangeError(false);
 
+    setSaving(true);
+    setErrorVisible(false);
+    setConflicts([]);
+    setConflictsSeen(false);
+
+    let saved = false;
     try {
-      setSaving(true);
-      setErrorVisible(false);
-      setConflicts([]);
-      setConflictsSeen(false);
       const input = { startDate: startIso, endDate: endIso, reason };
       const result = await createAbsence(who, input);
       setConflicts(result.conflicts ?? []);
       setConflictsSeen(true);
-      await load();
+      // The POST succeeded on its own: reset the draft so the same absence
+      // cannot be submitted twice.
+      setStartDate(parseIsoToDate(todayIso()));
+      setEndDate(parseIsoToDate(todayIso()));
+      setReason('Urlaub');
+      saved = true;
     } catch (err) {
       const parsed = parseTeamError(err);
       setErrorMessage(parsed.message);
@@ -138,6 +145,9 @@ export default function OwnerTeamAbsenceScreen() {
     } finally {
       setSaving(false);
     }
+
+    // Refresh separately: if only this fails, `load` shows its own retry error.
+    if (saved) await load();
   };
 
   const handleDelete = async (memberId: string, blockId: string) => {
@@ -184,6 +194,15 @@ export default function OwnerTeamAbsenceScreen() {
           message={errorMessage}
           onDismiss={() => setErrorVisible(false)}
         />
+
+        {listError && (
+          <GermanErrorBanner
+            visible
+            message={t('teamAbsenceListError')}
+            actionLabel={t('appointmentsRetry')}
+            onAction={load}
+          />
+        )}
 
         {/* For whom */}
         <Text style={styles.sectionHeading}>{t('teamAbsenceWhoHeading')}</Text>

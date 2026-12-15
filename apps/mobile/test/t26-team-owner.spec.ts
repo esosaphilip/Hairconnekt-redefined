@@ -7,8 +7,10 @@ import {
   staffStatus,
   emailCopyCase,
   requiresEmailConsent,
+  nextConsentOnEmailChange,
   isValidEmail,
   validateStaffForm,
+  hasErrors,
   buildCreateStaffPayload,
   buildUpdateStaffPayload,
   weeklyHoursSummary,
@@ -340,6 +342,24 @@ describe('T26 emailCopyCase / requiresEmailConsent', () => {
   });
 });
 
+describe('T26 nextConsentOnEmailChange (consent belongs to one address)', () => {
+  it('resets the tick as soon as the e-mail text changes', () => {
+    expect(nextConsentOnEmailChange('a@beispiel.de', 'b@beispiel.de', true)).toBe(false);
+  });
+
+  it('keeps the tick while the e-mail text is unchanged', () => {
+    expect(nextConsentOnEmailChange('a@beispiel.de', 'a@beispiel.de', true)).toBe(true);
+  });
+
+  it('ignores whitespace-only differences (same trimmed address)', () => {
+    expect(nextConsentOnEmailChange('a@beispiel.de', '  a@beispiel.de  ', true)).toBe(true);
+  });
+
+  it('leaves an unticked box unticked when the e-mail changes', () => {
+    expect(nextConsentOnEmailChange('a@beispiel.de', 'b@beispiel.de', false)).toBe(false);
+  });
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 7. Screens 5/6 — form validation
 // ─────────────────────────────────────────────────────────────────────────────
@@ -433,6 +453,26 @@ describe('T26 validateStaffForm', () => {
     expect(errors.emailConsent).toBeUndefined();
     expect(errors.displayName).toBeUndefined();
     expect(errors.serviceIds).toBeUndefined();
+  });
+});
+
+describe('T26 hasErrors (only counting set errors)', () => {
+  it('is false for an empty error object', () => {
+    expect(hasErrors({})).toBe(false);
+  });
+
+  it('is false when every key is present but undefined (Object.keys would count them)', () => {
+    expect(hasErrors({ displayName: undefined, email: undefined, emailConsent: undefined })).toBe(
+      false,
+    );
+  });
+
+  it('is true as soon as one error is set', () => {
+    expect(hasErrors({ displayName: 'required' })).toBe(true);
+  });
+
+  it('stays true when a cleared key is undefined next to a set one', () => {
+    expect(hasErrors({ displayName: undefined, email: 'invalid' })).toBe(true);
   });
 });
 
@@ -536,6 +576,27 @@ describe('T26 buildUpdateStaffPayload (only changed fields)', () => {
       email: 'neu@beispiel.de',
       emailConsent: false,
     });
+    expect('emailConsent' in payload).toBe(false);
+  });
+
+  it('reactivating an off e-mail sends the unchanged address plus the consent', () => {
+    const off = makeStaff({
+      email: 'amaka@beispiel.de',
+      emailStatus: 'off',
+      isOwner: false,
+      services: original.services,
+      schedule: original.schedule,
+      isBookable: true,
+    });
+    expect(buildUpdateStaffPayload(off, { ...unchanged, emailConsent: true })).toEqual({
+      email: 'amaka@beispiel.de',
+      emailConsent: true,
+    });
+  });
+
+  it('sends no e-mail field for an untouched active address', () => {
+    const payload = buildUpdateStaffPayload(original, unchanged);
+    expect('email' in payload).toBe(false);
     expect('emailConsent' in payload).toBe(false);
   });
 

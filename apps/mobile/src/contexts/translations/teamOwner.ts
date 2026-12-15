@@ -114,6 +114,10 @@ export const TEAM_OWNER_TRANSLATIONS = {
     de: 'Die Arbeitszeiten müssen innerhalb der Öffnungszeiten des Salons liegen.',
     en: 'Working hours must lie within the salon opening hours.',
   },
+  teamHoursUnavailable: {
+    de: 'Die Öffnungszeiten konnten nicht geladen werden.',
+    en: 'The opening hours could not be loaded.',
+  },
   teamAbsenceRow: { de: 'Abwesenheit eintragen', en: 'Add absence' },
   teamBookableTitle: { de: 'Buchbar', en: 'Bookable' },
   teamBookableHint: {
@@ -186,6 +190,10 @@ export const TEAM_OWNER_TRANSLATIONS = {
   teamAbsenceExistingHeading: { de: 'Bestehende Abwesenheiten', en: 'Existing absences' },
   teamAbsenceDelete: { de: 'Löschen', en: 'Delete' },
   teamAbsenceSave: { de: 'Speichern', en: 'Save' },
+  teamAbsenceListError: {
+    de: 'Die Liste konnte nicht geladen werden.',
+    en: 'The list could not be loaded.',
+  },
 
   // ─── Availability: clip warning after saving the salon hours (M1) ───
   teamAvailabilityClipWarning: {
