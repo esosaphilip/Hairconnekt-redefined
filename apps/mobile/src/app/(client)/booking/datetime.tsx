@@ -178,7 +178,9 @@ export default function ClientBookingDateTime() {
     if (selectedDate && providerIdValue) {
       void fetchSlots(selectedDate);
     }
-  }, [selectedDate, providerIdValue]);
+    // `slotsOptions` carries the scope (services + teamMode + staffId): changing the person or the
+    // services reloads the slots for the same day instead of showing the previous person's slots.
+  }, [selectedDate, providerIdValue, slotsOptions]);
 
   // Greyed "no free starts" days belong to the current scope (services + person), so switch scope clears them.
   useEffect(() => {
@@ -414,14 +416,16 @@ export default function ClientBookingDateTime() {
                 ? ` · ${[serviceNamesValue, durationLabel].filter(Boolean).join(', ')}`
                 : ` · ${t('teamClientNoPreferenceNote')}`}
             </Text>
-            <TouchableOpacity
-              style={styles.personChange}
-              onPress={goToStaffStep}
-              accessibilityRole="button"
-              accessibilityLabel={t('teamClientChange')}
-            >
-              <Text style={styles.personChangeText}>{t('teamClientChange')}</Text>
-            </TouchableOpacity>
+            {stepTotal >= 5 && (
+              <TouchableOpacity
+                style={styles.personChange}
+                onPress={goToStaffStep}
+                accessibilityRole="button"
+                accessibilityLabel={t('teamClientChange')}
+              >
+                <Text style={styles.personChangeText}>{t('teamClientChange')}</Text>
+              </TouchableOpacity>
+            )}
           </View>
         )}
 
