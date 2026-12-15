@@ -2,7 +2,7 @@
 // 1.0.7 M1 — Owner team. Screen 8: add an absence (full days) for one team member;
 // a whole-salon closure opens the provider-wide block screen instead. Conflicts are
 // surfaced and existing absences can be removed.
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -68,16 +68,22 @@ export default function OwnerTeamAbsenceScreen() {
     field: 'start',
   });
 
+  // Monotonic request id: a stale response must never overwrite a newer list.
+  const loadSeq = useRef(0);
+
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       setListError(false);
       const list = await listStaff();
+      if (seq !== loadSeq.current) return;
       setStaff(Array.isArray(list) ? list : []);
     } catch {
+      if (seq !== loadSeq.current) return;
       // A failed list load is its own, retryable error — never a save error.
       setListError(true);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, []);
 
@@ -126,28 +132,29 @@ export default function OwnerTeamAbsenceScreen() {
     setConflicts([]);
     setConflictsSeen(false);
 
-    let saved = false;
     try {
       const input = { startDate: startIso, endDate: endIso, reason };
       const result = await createAbsence(who, input);
       setConflicts(result.conflicts ?? []);
       setConflictsSeen(true);
       // The POST succeeded on its own: reset the draft so the same absence
-      // cannot be submitted twice.
+      // cannot be submitted twice. The form is locked while `saving`, so no
+      // new draft can be lost by this reset.
       setStartDate(parseIsoToDate(todayIso()));
       setEndDate(parseIsoToDate(todayIso()));
       setReason('Urlaub');
-      saved = true;
+      // Keep `saving` true until the refresh settles too: a second save cannot
+      // race it, and a refresh-only failure shows its own `listError` + retry,
+      // never a save error.
+      await load();
     } catch (err) {
+      // A POST failure skips the refresh (as before).
       const parsed = parseTeamError(err);
       setErrorMessage(parsed.message);
       setErrorVisible(true);
     } finally {
       setSaving(false);
     }
-
-    // Refresh separately: if only this fails, `load` shows its own retry error.
-    if (saved) await load();
   };
 
   const handleDelete = async (memberId: string, blockId: string) => {
@@ -209,9 +216,11 @@ export default function OwnerTeamAbsenceScreen() {
         <View style={styles.chipWrap} accessibilityRole="radiogroup">
           {/* Whole-salon closure is a provider-wide block, not one absence per person. */}
           <TouchableOpacity
-            style={styles.chip}
+            style={[styles.chip, saving && styles.disabled]}
             onPress={() => router.push('/(provider)/block-time')}
+            disabled={saving}
             accessibilityRole="button"
+            accessibilityState={{ disabled: saving }}
           >
             <Text style={styles.chipText}>{t('teamAbsenceWholeSalon')}</Text>
           </TouchableOpacity>
@@ -220,10 +229,11 @@ export default function OwnerTeamAbsenceScreen() {
             return (
               <TouchableOpacity
                 key={s.id}
-                style={[styles.chip, checked && styles.chipOn]}
+                style={[styles.chip, checked && styles.chipOn, saving && styles.disabled]}
                 onPress={() => setWho(s.id)}
+                disabled={saving}
                 accessibilityRole="radio"
-                accessibilityState={{ checked, selected: checked }}
+                accessibilityState={{ checked, selected: checked, disabled: saving }}
               >
                 <Text style={[styles.chipText, checked && styles.chipTextOn]}>{s.displayName}</Text>
               </TouchableOpacity>
@@ -236,9 +246,11 @@ export default function OwnerTeamAbsenceScreen() {
           <View style={styles.dateField}>
             <Text style={styles.label}>{t('teamAbsenceFrom')}</Text>
             <TouchableOpacity
-              style={[styles.dateInput, rangeError && styles.inputError]}
+              style={[styles.dateInput, rangeError && styles.inputError, saving && styles.disabled]}
               onPress={() => openPicker('start')}
+              disabled={saving}
               accessibilityRole="button"
+              accessibilityState={{ disabled: saving }}
             >
               <Text style={styles.dateValue}>{toDisplay(startDate)}</Text>
             </TouchableOpacity>
@@ -246,9 +258,11 @@ export default function OwnerTeamAbsenceScreen() {
           <View style={styles.dateField}>
             <Text style={styles.label}>{t('teamAbsenceTo')}</Text>
             <TouchableOpacity
-              style={[styles.dateInput, rangeError && styles.inputError]}
+              style={[styles.dateInput, rangeError && styles.inputError, saving && styles.disabled]}
               onPress={() => openPicker('end')}
+              disabled={saving}
               accessibilityRole="button"
+              accessibilityState={{ disabled: saving }}
             >
               <Text style={styles.dateValue}>{toDisplay(endDate)}</Text>
             </TouchableOpacity>
@@ -269,10 +283,11 @@ export default function OwnerTeamAbsenceScreen() {
             return (
               <TouchableOpacity
                 key={option}
-                style={[styles.chip, checked && styles.chipOn]}
+                style={[styles.chip, checked && styles.chipOn, saving && styles.disabled]}
                 onPress={() => setReason(option)}
+                disabled={saving}
                 accessibilityRole="radio"
-                accessibilityState={{ checked, selected: checked }}
+                accessibilityState={{ checked, selected: checked, disabled: saving }}
               >
                 <Text style={[styles.chipText, checked && styles.chipTextOn]}>{option}</Text>
               </TouchableOpacity>
@@ -354,7 +369,12 @@ export default function OwnerTeamAbsenceScreen() {
       />
 
       <View style={styles.footer}>
-        <PrimaryButton label={t('teamAbsenceSave')} onPress={handleSave} loading={saving} />
+        <PrimaryButton
+          label={t('teamAbsenceSave')}
+          onPress={handleSave}
+          loading={saving}
+          disabled={saving}
+        />
       </View>
     </SafeAreaView>
   );
@@ -407,6 +427,7 @@ const styles = StyleSheet.create({
   chipOn: { backgroundColor: colors.primary, borderColor: colors.primary },
   chipText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.sm, color: colors.primary },
   chipTextOn: { color: colors.background },
+  disabled: { opacity: 0.6 },
 
   dateRow: { flexDirection: 'row', gap: spacing.sm, marginBottom: spacing.lg },
   dateField: { flex: 1 },
