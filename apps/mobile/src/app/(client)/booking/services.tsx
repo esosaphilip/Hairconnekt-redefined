@@ -47,6 +47,9 @@ export default function ClientBookingServices() {
   const [sections, setSections] = useState<ServiceSection[]>([]);
   const [selectedServices, setSelectedServices] = useState<Map<string, BookingService>>(new Map());
   const [teamMode, setTeamMode] = useState(false);
+  // The profile read is async — "Weiter" must wait for it so a fast tap can't send a team
+  // salon down the classic flow (HAI-34). A failed read falls back to classic (loaded anyway).
+  const [isModeLoaded, setIsModeLoaded] = useState(false);
   const [isRouting, setIsRouting] = useState(false);
 
   useEffect(() => {
@@ -55,6 +58,7 @@ export default function ClientBookingServices() {
       void fetchProviderMode();
     } else {
       setIsLoading(false);
+      setIsModeLoaded(true);
     }
   }, [providerIdValue]);
 
@@ -69,6 +73,8 @@ export default function ClientBookingServices() {
     } catch {
       // A failed profile read must never block booking — fall back to the classic flow.
       setTeamMode(false);
+    } finally {
+      setIsModeLoaded(true);
     }
   };
 
@@ -150,7 +156,7 @@ export default function ClientBookingServices() {
   const totalSteps = teamMode ? 5 : 4;
 
   const handleNext = async () => {
-    if (selectedServices.size === 0 || !providerIdValue || isRouting) return;
+    if (selectedServices.size === 0 || !providerIdValue || isRouting || !isModeLoaded) return;
     const serviceIds = Array.from(selectedServices.keys());
     const joinedIds = serviceIds.join(',');
 
@@ -304,9 +310,9 @@ export default function ClientBookingServices() {
             </Text>
           </View>
           <TouchableOpacity 
-            style={[styles.nextButton, (selectedServices.size === 0 || isRouting) && styles.nextButtonDisabled]} 
+            style={[styles.nextButton, (selectedServices.size === 0 || isRouting || !isModeLoaded) && styles.nextButtonDisabled]} 
             onPress={() => void handleNext()}
-            disabled={selectedServices.size === 0 || isRouting}
+            disabled={selectedServices.size === 0 || isRouting || !isModeLoaded}
           >
             <Text style={styles.nextButtonText}>{t('next')}</Text>
           </TouchableOpacity>

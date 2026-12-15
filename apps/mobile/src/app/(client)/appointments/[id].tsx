@@ -15,7 +15,6 @@ import { API } from '../../../utils/api';
 import { getBookingLocation } from '@/utils/bookingLocation';
 import { openDirections } from '@/utils/openDirections';
 import { bookingStaffDisplay } from '@/utils/teamClient';
-import type { ProviderType } from '@hairconnekt/types';
 
 export default function AppointmentDetails() {
   const router = useRouter();
@@ -148,11 +147,8 @@ export default function AppointmentDetails() {
     tAtYourAddress: t('bookingLocationMobileAtClient'),
   });
 
-  // Team bookings surface the resolved member, or the "assigned by the salon" placeholder.
-  const staffDisplay = bookingStaffDisplay({
-    staff: booking.staff ?? null,
-    provider: provider.providerType ? { providerType: provider.providerType as ProviderType } : null,
-  });
+  // The appointment detail only ever shows a resolved person; classic salons show nothing.
+  const staffDisplay = bookingStaffDisplay({ staff: booking.staff ?? null });
 
   const openChat = async (providerUserId: string) => {
     if (!providerUserId) return;

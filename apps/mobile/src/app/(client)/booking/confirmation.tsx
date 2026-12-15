@@ -9,7 +9,6 @@ import { apiJson } from '@/services/apiClient';
 import { GermanErrorBanner } from '@/components/GermanErrorBanner';
 import { bookingStaffDisplay } from '@/utils/teamClient';
 import { debugError } from '@/utils/logger';
-import type { ProviderType } from '@hairconnekt/types';
 
 const DEFAULT_AVATAR = require('../../../assets/avatar-placeholder.jpg');
 
@@ -57,7 +56,7 @@ type ConversationCreateResponse = {
 
 export default function BookingConfirmation() {
   const router = useRouter();
-  const { booking: bookingParam } = useLocalSearchParams();
+  const { booking: bookingParam, teamMode: teamModeParam } = useLocalSearchParams();
   const { t, lang } = useLanguage();
   const [errorVisible, setErrorVisible] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
@@ -101,9 +100,12 @@ export default function BookingConfirmation() {
   const totalPrice = booking?.totalPrice || 0;
 
   // Screen 22 — the assigned team member, or the "assigned by the salon" placeholder.
+  // The placeholder is a team-flow affordance only, so it needs the `teamMode=1` carried
+  // from the details step; classic bookings show nothing when no person is resolved.
+  const teamModeValue = (Array.isArray(teamModeParam) ? teamModeParam[0] : teamModeParam) === '1';
   const staffDisplay = bookingStaffDisplay({
     staff: booking?.staff ?? null,
-    provider: provider?.providerType ? { providerType: provider.providerType as ProviderType } : null,
+    teamMode: teamModeValue,
   });
   const staffInitial = staffDisplay.kind === 'name' ? staffDisplay.name.trim().charAt(0).toUpperCase() : '';
 

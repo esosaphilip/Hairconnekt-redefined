@@ -149,21 +149,55 @@ export type BookingStaffDisplay =
   | { kind: 'none' };
 
 /**
- * How to label the person on a booking: the resolved name, the "assigned by the salon"
- * placeholder for team providers, or nothing for classic providers.
+ * How to label the person on a booking. A resolved `staff` always wins (its name is shown).
+ * "Teammitglied – wird vom Salon zugeteilt" is a team-flow placeholder only, so it is shown
+ * solely when `teamMode` is set. Classic bookings (and Meine Termine / appointment detail,
+ * which never know the flow) show nothing when no person is resolved.
  */
 export function bookingStaffDisplay(input: {
   staff: { displayName: string | null } | null;
-  provider: { providerType: ProviderType } | null;
+  teamMode?: boolean;
 }): BookingStaffDisplay {
   if (input.staff?.displayName) {
     return { kind: 'name', name: input.staff.displayName };
   }
-  const providerType = input.provider?.providerType;
-  if (providerType && (TEAM_PROVIDER_TYPES as readonly string[]).includes(providerType)) {
+  if (input.teamMode) {
     return { kind: 'assigned' };
   }
   return { kind: 'none' };
+}
+
+export interface BookingDetailsPathInput {
+  providerId?: string;
+  selectedServiceIds?: string;
+  totalPrice?: string;
+  date?: string;
+  time?: string;
+  /** True only for the team flow; adds `teamMode=1`. */
+  teamMode?: boolean;
+  staffId?: string;
+  staffName?: string;
+  totalSteps?: number;
+}
+
+/**
+ * One builder for the `/booking/details` route, shared by the login redirect (both the
+ * pre-flight and the 401/403 catch) and the "slot taken" alternative picker, so a guest who
+ * logs in mid-flow keeps their chosen person (`teamMode` / `staffId` / `staffName` / `totalSteps`).
+ */
+export function buildBookingDetailsPath(input: BookingDetailsPathInput): string {
+  const params = new URLSearchParams();
+  if (input.providerId) params.set('providerId', input.providerId);
+  if (input.selectedServiceIds) params.set('selectedServiceIds', input.selectedServiceIds);
+  if (input.totalPrice) params.set('totalPrice', input.totalPrice);
+  if (input.date) params.set('date', input.date);
+  if (input.time) params.set('time', input.time);
+  if (input.teamMode) params.set('teamMode', '1');
+  if (input.staffId) params.set('staffId', input.staffId);
+  if (input.staffName) params.set('staffName', input.staffName);
+  if (input.totalSteps) params.set('totalSteps', String(input.totalSteps));
+  const query = params.toString();
+  return `/(client)/booking/details${query ? '?' + query : ''}`;
 }
 
 export interface SlotAlternativeOption {

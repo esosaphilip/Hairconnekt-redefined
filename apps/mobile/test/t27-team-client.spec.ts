@@ -7,6 +7,7 @@ import {
   slotsOptionsFor,
   createBookingStaffField,
   bookingStaffDisplay,
+  buildBookingDetailsPath,
   mapSlotAlternatives,
   shouldShowNextFreeDay,
   TEAM_PROVIDER_TYPES,
@@ -193,52 +194,120 @@ describe('T27 createBookingStaffField', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 6. Person label for a booking
+// 6. Person label for a booking (HAI-34: the placeholder is team-flow only)
 // ─────────────────────────────────────────────────────────────────────────────
 describe('T27 bookingStaffDisplay', () => {
   it('shows the person name when the booking has a staff member', () => {
-    expect(bookingStaffDisplay({ staff: { displayName: 'Amaka' }, provider: { providerType: 'salon' } })).toEqual({
+    expect(bookingStaffDisplay({ staff: { displayName: 'Amaka' }, teamMode: true })).toEqual({
       kind: 'name',
       name: 'Amaka',
     });
   });
 
-  it('shows the assigned label for a team booking without a resolved person (salon)', () => {
-    expect(bookingStaffDisplay({ staff: null, provider: { providerType: 'salon' } })).toEqual({
+  it('shows the person name even outside team mode when a staff member is set', () => {
+    expect(bookingStaffDisplay({ staff: { displayName: 'Amaka' }, teamMode: false })).toEqual({
+      kind: 'name',
+      name: 'Amaka',
+    });
+  });
+
+  it('shows nothing for a classic salon booking without a resolved person (regression)', () => {
+    expect(bookingStaffDisplay({ staff: null, teamMode: false })).toEqual({ kind: 'none' });
+  });
+
+  it('shows the assigned placeholder only for a team booking without a resolved person', () => {
+    expect(bookingStaffDisplay({ staff: null, teamMode: true })).toEqual({ kind: 'assigned' });
+  });
+
+  it('treats a staff member with a null displayName as the assigned label in team mode', () => {
+    expect(bookingStaffDisplay({ staff: { displayName: null }, teamMode: true })).toEqual({
       kind: 'assigned',
     });
   });
 
-  it('shows the assigned label for a barber booking without a resolved person', () => {
-    expect(bookingStaffDisplay({ staff: null, provider: { providerType: 'barber' } })).toEqual({
-      kind: 'assigned',
-    });
-  });
-
-  it('treats a staff member with a null displayName as the assigned label', () => {
-    expect(bookingStaffDisplay({ staff: { displayName: null }, provider: { providerType: 'salon' } })).toEqual({
-      kind: 'assigned',
-    });
-  });
-
-  it('shows nothing for a classic freelancer booking', () => {
-    expect(bookingStaffDisplay({ staff: null, provider: { providerType: 'freelancer' } })).toEqual({
+  it('treats a staff member with a null displayName as nothing outside team mode', () => {
+    expect(bookingStaffDisplay({ staff: { displayName: null }, teamMode: false })).toEqual({
       kind: 'none',
     });
-  });
-
-  it('shows nothing for a classic mobile booking', () => {
-    expect(bookingStaffDisplay({ staff: null, provider: { providerType: 'mobile' } })).toEqual({
-      kind: 'none',
-    });
-  });
-
-  it('shows nothing when the provider is unknown', () => {
-    expect(bookingStaffDisplay({ staff: null, provider: null })).toEqual({ kind: 'none' });
   });
 
   it('TEAM_PROVIDER_TYPES lists exactly salon and barber', () => {
     expect([...TEAM_PROVIDER_TYPES].sort()).toEqual(['barber', 'salon']);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6b. Details return path (login redirect + alternative picker share it)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T27 buildBookingDetailsPath', () => {
+  it('carries the person and step count for a team booking', () => {
+    const path = buildBookingDetailsPath({
+      providerId: 'p1',
+      selectedServiceIds: 's1,s2',
+      totalPrice: '80.00',
+      date: '2026-12-18',
+      time: '11:30',
+      teamMode: true,
+      staffId: 'st-1',
+      staffName: 'Amaka',
+      totalSteps: 5,
+    });
+    expect(path).toBe(
+      '/(client)/booking/details?providerId=p1&selectedServiceIds=s1%2Cs2&totalPrice=80.00&date=2026-12-18&time=11%3A30&teamMode=1&staffId=st-1&staffName=Amaka&totalSteps=5',
+    );
+  });
+
+  it('omits every team param for a classic booking', () => {
+    const path = buildBookingDetailsPath({
+      providerId: 'p1',
+      selectedServiceIds: 's1',
+      totalPrice: '40.00',
+      date: '2026-12-18',
+      time: '09:00',
+      teamMode: false,
+      totalSteps: 4,
+    });
+    expect(path).toBe(
+      '/(client)/booking/details?providerId=p1&selectedServiceIds=s1&totalPrice=40.00&date=2026-12-18&time=09%3A00&totalSteps=4',
+    );
+    expect(path).not.toContain('teamMode');
+    expect(path).not.toContain('staffId');
+  });
+
+  it('omits empty optional fields', () => {
+    const path = buildBookingDetailsPath({ date: '2026-12-18', time: '09:00' });
+    expect(path).toBe('/(client)/booking/details?date=2026-12-18&time=09%3A00');
+  });
+
+  it('keeps the chosen person through the login redirect and the alternative picker', () => {
+    const login = buildBookingDetailsPath({
+      providerId: 'p1',
+      selectedServiceIds: 's1',
+      totalPrice: '80.00',
+      date: '2026-12-18',
+      time: '11:30',
+      teamMode: true,
+      staffId: 'st-1',
+      staffName: 'Amaka',
+      totalSteps: 5,
+    });
+    const alternative = buildBookingDetailsPath({
+      providerId: 'p1',
+      selectedServiceIds: 's1',
+      totalPrice: '80.00',
+      date: '2026-12-19',
+      time: '09:00',
+      teamMode: true,
+      staffId: 'st-1',
+      staffName: 'Amaka',
+      totalSteps: 5,
+    });
+    for (const path of [login, alternative]) {
+      expect(path).toContain('teamMode=1');
+      expect(path).toContain('staffId=st-1');
+      expect(path).toContain('staffName=Amaka');
+      expect(path).toContain('totalSteps=5');
+    }
   });
 });
 

@@ -177,8 +177,10 @@ export default function RescheduleAppointment() {
           .map((service) => service.id)
           .filter((serviceId): serviceId is string => Boolean(serviceId));
         const serviceQuery = serviceIds.length > 0 ? `&serviceIds=${serviceIds.join(',')}` : '';
+        // Reschedule keeps the person server-side, so show that person's free times when known.
+        const staffQuery = booking.staff?.id ? `&staffId=${booking.staff.id}` : '';
         const response = await apiJson<SlotsResponse>(
-          `/providers/${booking.provider.id}/slots?date=${selectedDate}${serviceQuery}`,
+          `/providers/${booking.provider.id}/slots?date=${selectedDate}${serviceQuery}${staffQuery}`,
           {
             auth: true,
           },

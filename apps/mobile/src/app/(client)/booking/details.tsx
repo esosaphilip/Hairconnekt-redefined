@@ -11,7 +11,7 @@ import { formatAmount } from '@/utils/format';
 import { ApiError, apiJson } from '@/services/apiClient';
 import { createBooking } from '@/services/teamService';
 import { parseTeamError } from '@/utils/teamErrors';
-import { mapSlotAlternatives, type SlotAlternativeOption } from '@/utils/teamClient';
+import { buildBookingDetailsPath, mapSlotAlternatives, type SlotAlternativeOption } from '@/utils/teamClient';
 import { formatShortDate } from '@/utils/teamFormat';
 import type { CreateBookingInput } from '@/types/team';
 import { SlotTakenSheet } from '@/components/team/client/SlotTakenSheet';
@@ -227,13 +227,17 @@ export default function BookingDetails() {
 
       const accessToken = await tokenStorage.getAccessToken();
       if (!accessToken) {
-        const params = new URLSearchParams();
-        if (providerIdValue) params.set('providerId', providerIdValue);
-        if (selectedServiceIdsValue) params.set('selectedServiceIds', selectedServiceIdsValue);
-        if (totalPriceValue) params.set('totalPrice', totalPriceValue);
-        if (dateValue) params.set('date', dateValue);
-        if (timeValue) params.set('time', timeValue);
-        const destination = `/(client)/booking/details${params.toString() ? '?' + params.toString() : ''}`;
+        const destination = buildBookingDetailsPath({
+          providerId: providerIdValue,
+          selectedServiceIds: selectedServiceIdsValue,
+          totalPrice: totalPriceValue,
+          date: dateValue,
+          time: timeValue,
+          teamMode: teamModeValue,
+          staffId: staffIdValue,
+          staffName: staffNameValue,
+          totalSteps: totalStepsValue,
+        });
         router.replace(`/(auth)/login?returnTo=${encodeURIComponent(destination)}` as any);
         return;
       }
@@ -313,22 +317,31 @@ export default function BookingDetails() {
 
       const bookingResult = await createBooking(bookingData);
       
+      // Screen 22 needs to know the flow was team to show the "assigned by the salon"
+      // placeholder; classic bookings pass nothing and show no placeholder.
       router.replace({ 
         pathname: '/(client)/booking/confirmation', 
-        params: { booking: JSON.stringify(bookingResult) }
+        params: {
+          booking: JSON.stringify(bookingResult),
+          ...(teamModeValue ? { teamMode: '1' } : {}),
+        }
       });
       
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const status = error instanceof ApiError ? error.status : (error as any)?.status ?? (error as any)?.response?.status;
       if (msg.includes('No authentication token') || status === 401 || status === 403) {
-        const params = new URLSearchParams();
-        if (providerIdValue) params.set('providerId', providerIdValue);
-        if (selectedServiceIdsValue) params.set('selectedServiceIds', selectedServiceIdsValue);
-        if (totalPriceValue) params.set('totalPrice', totalPriceValue);
-        if (dateValue) params.set('date', dateValue);
-        if (timeValue) params.set('time', timeValue);
-        const destination = `/(client)/booking/details${params.toString() ? '?' + params.toString() : ''}`;
+        const destination = buildBookingDetailsPath({
+          providerId: providerIdValue,
+          selectedServiceIds: selectedServiceIdsValue,
+          totalPrice: totalPriceValue,
+          date: dateValue,
+          time: timeValue,
+          teamMode: teamModeValue,
+          staffId: staffIdValue,
+          staffName: staffNameValue,
+          totalSteps: totalStepsValue,
+        });
         router.replace(`/(auth)/login?returnTo=${encodeURIComponent(destination)}` as any);
         return;
       }
@@ -369,17 +382,18 @@ export default function BookingDetails() {
   // Screen 21: re-enter the details step with the chosen alternative (same person).
   const handleSelectAlternative = (option: SlotAlternativeOption) => {
     setSlotTaken(null);
-    const params = new URLSearchParams();
-    if (providerIdValue) params.set('providerId', providerIdValue);
-    if (selectedServiceIdsValue) params.set('selectedServiceIds', selectedServiceIdsValue);
-    if (totalPriceValue) params.set('totalPrice', totalPriceValue);
-    params.set('date', option.date);
-    params.set('time', option.time);
-    if (teamModeValue) params.set('teamMode', '1');
-    if (staffIdValue) params.set('staffId', staffIdValue);
-    if (staffNameValue) params.set('staffName', staffNameValue);
-    params.set('totalSteps', String(totalStepsValue));
-    router.replace(`/(client)/booking/details?${params.toString()}` as any);
+    const destination = buildBookingDetailsPath({
+      providerId: providerIdValue,
+      selectedServiceIds: selectedServiceIdsValue,
+      totalPrice: totalPriceValue,
+      date: option.date,
+      time: option.time,
+      teamMode: teamModeValue,
+      staffId: staffIdValue,
+      staffName: staffNameValue,
+      totalSteps: totalStepsValue,
+    });
+    router.replace(destination as any);
   };
 
   // Screen 21: "Andere Zeit wählen" returns to the date & time step.

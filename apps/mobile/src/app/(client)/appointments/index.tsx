@@ -13,7 +13,6 @@ import { debugError } from '@/utils/logger';
 import { getBookingLocation } from '../../../utils/bookingLocation';
 import { openDirections } from '../../../utils/openDirections';
 import { bookingStaffDisplay } from '@/utils/teamClient';
-import type { ProviderType } from '@hairconnekt/types';
 
 type TabType = 'upcoming' | 'completed' | 'cancelled';
 
@@ -139,11 +138,8 @@ export default function AppointmentsList() {
       
     const badge = getBadgeProps(item.status);
 
-    // Team bookings surface the resolved member, or the "assigned by the salon" placeholder.
-    const staffDisplay = bookingStaffDisplay({
-      staff: item.staff ?? null,
-      provider: provider.providerType ? { providerType: provider.providerType as ProviderType } : null,
-    });
+    // Meine Termine only ever shows a resolved person; classic salons show nothing.
+    const staffDisplay = bookingStaffDisplay({ staff: item.staff ?? null });
 
     return (
       <TouchableOpacity 
