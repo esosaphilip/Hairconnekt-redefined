@@ -64,6 +64,7 @@ export default function ClientBookingDateTime() {
     staffName,
     serviceNames,
     totalDuration,
+    refresh,
   } = useLocalSearchParams<{
     providerId: string;
     selectedServiceIds: string;
@@ -74,6 +75,7 @@ export default function ClientBookingDateTime() {
     staffName: string;
     serviceNames: string;
     totalDuration: string;
+    refresh: string;
   }>();
   const { t, lang } = useLanguage();
   const providerIdValue = normalizeParam(providerId);
@@ -84,6 +86,9 @@ export default function ClientBookingDateTime() {
   const staffIdValue = normalizeParam(staffId);
   const staffNameValue = normalizeParam(staffName);
   const teamModeValue = normalizeParam(teamMode) === '1';
+  // BUG-113: a changing cache-buster re-runs the slot-load effect when returning with an unchanged
+  // scope (same day, services and person), so the rejected slot is no longer shown as selected.
+  const refreshValue = normalizeParam(refresh);
 
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState<string>('');
@@ -187,7 +192,8 @@ export default function ClientBookingDateTime() {
     }
     // `slotsOptions` carries the scope (services + teamMode + staffId): changing the person or the
     // services reloads the slots for the same day instead of showing the previous person's slots.
-  }, [selectedDate, providerIdValue, slotsOptions]);
+    // `refreshValue` is the returning-from-details cache-buster (BUG-113).
+  }, [selectedDate, providerIdValue, slotsOptions, refreshValue]);
 
   // Greyed "no free starts" days belong to the current scope (services + person), so switch scope clears them.
   useEffect(() => {

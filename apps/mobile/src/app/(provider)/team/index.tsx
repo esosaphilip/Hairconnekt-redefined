@@ -91,7 +91,7 @@ export default function OwnerTeamListScreen() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/profile')}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

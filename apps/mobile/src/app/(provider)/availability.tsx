@@ -154,7 +154,7 @@ export default function AvailabilityScreen() {
       setShowToast(true);
       setTimeout(() => {
         setShowToast(false);
-        router.back();
+        router.replace('/(provider)/profile');
       }, 1500);
 
     } catch (error: any) {
@@ -178,7 +178,7 @@ export default function AvailabilityScreen() {
     <SafeAreaView style={styles.safeContainer}>
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/profile')}
           style={styles.backButton}
           accessibilityRole="button"
           accessibilityLabel={t('back')}

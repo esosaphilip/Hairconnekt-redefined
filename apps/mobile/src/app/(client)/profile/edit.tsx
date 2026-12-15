@@ -100,7 +100,7 @@ export default function ClientProfileEditScreen() {
       });
 
       if (res.ok) {
-        router.back();
+        router.replace('/(client)/profile');
       } else {
         const status = res.status;
         setErrorMessage(mapHttpError(status, undefined, lang));
@@ -188,7 +188,7 @@ export default function ClientProfileEditScreen() {
       >
         <View style={styles.header}>
           <TouchableOpacity
-            onPress={() => router.back()}
+            onPress={() => router.replace('/(client)/profile')}
             style={styles.backButton}
             accessibilityRole="button"
             accessibilityLabel={t('back')}

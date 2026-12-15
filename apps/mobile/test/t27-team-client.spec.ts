@@ -366,6 +366,12 @@ describe('T27 buildBookingStepPath', () => {
     );
   });
 
+  it('carries the refresh cache-buster for the datetime step (BUG-113)', () => {
+    expect(buildBookingStepPath('datetime', { providerId: 'p1', refresh: '1700000000000' })).toBe(
+      '/(client)/booking/datetime?providerId=p1&refresh=1700000000000',
+    );
+  });
+
   it('buildBookingDetailsPath is the details step of the same builder', () => {
     const input = {
       providerId: 'p1',

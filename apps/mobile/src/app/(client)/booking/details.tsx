@@ -418,6 +418,8 @@ export default function BookingDetails() {
   };
 
   // The booking screens are tab routes, so back() leaves the flow — go to the date & time step explicitly.
+  // The `refresh` cache-buster makes the (still mounted) datetime step reload its slots and drop the
+  // previously selected time, so the rejected slot is no longer shown as selected.
   const goToDateTimeStep = () => {
     router.push(
       buildBookingStepPath('datetime', {
@@ -430,6 +432,7 @@ export default function BookingDetails() {
         staffName: staffNameValue,
         serviceNames: serviceNamesParamValue,
         totalDuration: totalDurationParamValue,
+        refresh: String(Date.now()),
       }) as any,
     );
   };

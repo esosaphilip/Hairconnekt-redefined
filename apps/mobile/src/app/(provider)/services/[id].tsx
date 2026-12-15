@@ -118,7 +118,7 @@ export default function ProviderServiceEditScreen() {
         timeoutMs: 20000,
       });
       
-      router.back();
+      router.replace('/(provider)/services');
     } catch (error: any) {
       setErrorAction('save');
       setErrorStatus(error?.status ?? error?.response?.status);
@@ -142,7 +142,7 @@ export default function ProviderServiceEditScreen() {
       <View style={styles.topBar}>
         <TouchableOpacity
           style={styles.backBtn}
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/services')}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, ScrollView, ActivityIndicator, Image, Alert } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { colors, fonts, fontSizes, spacing, shadows, borderRadius, layout } from '../../../theme';
@@ -42,14 +42,12 @@ export default function ProviderProfileHubScreen() {
   const [user, setUser] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
+  // Only the first load shows the full-screen spinner; a focus reload keeps the current data.
+  const loadedOnceRef = useRef(false);
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
-      setIsLoading(true);
+      if (!loadedOnceRef.current) setIsLoading(true);
       const [pData, uData] = await Promise.all([
         apiJson<any>('/providers/me', { auth: true }).catch(() => null),
         apiJson<any>('/users/me', { auth: true }).catch(() => null),
@@ -60,9 +58,17 @@ export default function ProviderProfileHubScreen() {
     } catch (error) {
       debugError('Provider profile hub load failed', error);
     } finally {
+      loadedOnceRef.current = true;
       setIsLoading(false);
     }
-  };
+  }, []);
+
+  // Reload on focus so returning from Edit / Availability shows fresh data.
+  useFocusEffect(
+    useCallback(() => {
+      loadData();
+    }, [loadData]),
+  );
 
   const handlePickAvatar = async () => {
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
