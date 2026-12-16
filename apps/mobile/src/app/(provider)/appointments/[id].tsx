@@ -38,7 +38,7 @@ import { useSetupStatus } from '@/hooks/useSetupStatus';
 import { listStaff, reassignBookingStaff } from '@/services/teamService';
 import type { Staff } from '@/types/team';
 import { parseTeamError } from '@/utils/teamErrors';
-import { eligibleStaffForBooking } from '@/utils/teamOwnerBookings';
+import { eligibleStaffForBooking, staffMissingBookedServices } from '@/utils/teamOwnerBookings';
 import { InitialsAvatar } from '@/components/team/owner/InitialsAvatar';
 import { ReassignSheet } from '@/components/team/owner/ReassignSheet';
 
@@ -778,9 +778,9 @@ export default function ProviderAppointmentDetailScreen() {
           displayName: member.displayName,
           isOwner: member.isOwner,
         }))}
-        excludedNames={staffList
-          .filter((member) => !eligibleStaff.some((eligible) => eligible.id === member.id))
-          .map((member) => member.displayName)}
+        excludedNames={staffMissingBookedServices(booking, staffList).map(
+          (member) => member.displayName,
+        )}
         currentStaffId={booking.staff?.id ?? null}
         applying={isReassigning}
         errorMessage={reassignError}

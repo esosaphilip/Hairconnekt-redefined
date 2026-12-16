@@ -41,7 +41,7 @@ interface Props {
   requestedStaffName: string | null;
   /** Eligible members (offer the booked services and are bookable). */
   people: ReassignPerson[];
-  /** Members filtered out; their names are listed in the footer note. */
+  /** Members who do not offer the booked services; listed in the footer note. */
   excludedNames: string[];
   /** The member currently assigned (rendered as „aktuell"). */
   currentStaffId: string | null;

@@ -53,25 +53,43 @@ export interface EligibilityMember {
   services?: ReadonlyArray<{ id: string }> | null;
 }
 
+const neededServiceIds = (booking: BookingWithServices): Set<string> => {
+  const needed = new Set<string>();
+  for (const service of booking.services ?? []) {
+    if (service?.id) needed.add(service.id);
+  }
+  return needed;
+};
+
+const offersEveryService = (member: EligibilityMember, needed: Set<string>): boolean => {
+  if (needed.size === 0) return true;
+  const offered = new Set((member.services ?? []).map((service) => service.id));
+  for (const id of needed) {
+    if (!offered.has(id)) return false;
+  }
+  return true;
+};
+
 /** Bookable members who offer every booked service (order preserved). */
 export function eligibleStaffForBooking<T extends EligibilityMember>(
   booking: BookingWithServices,
   staff: readonly T[],
 ): T[] {
-  const needed = new Set<string>();
-  for (const service of booking.services ?? []) {
-    if (service?.id) needed.add(service.id);
-  }
+  const needed = neededServiceIds(booking);
+  return staff.filter((member) => member.isBookable === true && offersEveryService(member, needed));
+}
 
-  return staff.filter((member) => {
-    if (member.isBookable !== true) return false;
-    if (needed.size === 0) return true;
-    const offered = new Set((member.services ?? []).map((service) => service.id));
-    for (const id of needed) {
-      if (!offered.has(id)) return false;
-    }
-    return true;
-  });
+/**
+ * Members who do not offer every booked service (order preserved), regardless of
+ * bookability. The reassign footer lists these names, so a member who does offer
+ * the services but is switched to not bookable stays out of it.
+ */
+export function staffMissingBookedServices<T extends EligibilityMember>(
+  booking: BookingWithServices,
+  staff: readonly T[],
+): T[] {
+  const needed = neededServiceIds(booking);
+  return staff.filter((member) => !offersEveryService(member, needed));
 }
 
 export interface BookingAssignment {
@@ -169,6 +187,19 @@ export function openTodayCount<T extends BookingOpenLike>(
   opts: OpenTodayOptions,
 ): number {
   return openTodayBookings(bookings, opts).length;
+}
+
+export interface BookingStatusLike {
+  id: string;
+  status?: string | null;
+}
+
+/**
+ * Of the given rows, the ones still CONFIRMED. `completeBooking`/`bulkComplete`
+ * only move IN_PROGRESS → COMPLETED, so these rows must be started first (screen 13).
+ */
+export function rowsNeedingStart<T extends BookingStatusLike>(bookings: readonly T[]): T[] {
+  return bookings.filter((booking) => booking.status === 'CONFIRMED');
 }
 
 // ─── Screen 13: bulk-complete result → per-row state ──────────────────────────

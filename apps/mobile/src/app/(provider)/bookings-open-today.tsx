@@ -18,12 +18,12 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { colors, fonts, fontSizes, spacing, borderRadius, shadows, layout } from '../../theme';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { apiJson } from '@/services/apiClient';
+import { apiFetch, apiJson } from '@/services/apiClient';
 import { debugError } from '@/utils/logger';
 import { formatBookingTime } from '@/utils/format';
 import { useSetupStatus } from '@/hooks/useSetupStatus';
 import { bulkCompleteBookings } from '@/services/teamService';
-import { openTodayBookings, mapBulkCompleteResults } from '@/utils/teamOwnerBookings';
+import { openTodayBookings, mapBulkCompleteResults, rowsNeedingStart } from '@/utils/teamOwnerBookings';
 import type { BulkRowState } from '@/utils/teamOwnerBookings';
 
 interface OpenTodayBooking {
@@ -79,10 +79,34 @@ export default function BookingsOpenTodayScreen() {
   const openList = openTodayBookings(bookings, { today: todayStr, now: nowStr });
   const remaining = openList.filter((booking) => rowStates[booking.id] !== 'completed');
   const openCount = remaining.length;
+  const needsStartIds = new Set(rowsNeedingStart(openList).map((booking) => booking.id));
+
+  // The backend only completes IN_PROGRESS bookings, so a row the owner never
+  // started must be started first — the same `PATCH /bookings/:id/start` the
+  // provider Home uses. Returns false on any failure so the caller marks the row.
+  const startBookingRow = async (bookingId: string): Promise<boolean> => {
+    try {
+      const response = await apiFetch(`/bookings/${bookingId}/start`, {
+        auth: true,
+        method: 'PATCH',
+      });
+      return response.ok;
+    } catch (error) {
+      debugError('Provider open-today start failed', error);
+      return false;
+    }
+  };
 
   const completeOne = async (bookingId: string) => {
     try {
       setBusyId(bookingId);
+      if (needsStartIds.has(bookingId)) {
+        const started = await startBookingRow(bookingId);
+        if (!started) {
+          setRowStates((prev) => ({ ...prev, [bookingId]: 'error' }));
+          return;
+        }
+      }
       const result = await bulkCompleteBookings([bookingId]);
       setRowStates((prev) => ({ ...prev, ...mapBulkCompleteResults(result) }));
     } catch (error) {
@@ -96,8 +120,23 @@ export default function BookingsOpenTodayScreen() {
   const completeAll = async () => {
     try {
       setIsBulkCompleting(true);
-      const result = await bulkCompleteBookings(remaining.map((booking) => booking.id));
-      setRowStates((prev) => ({ ...prev, ...mapBulkCompleteResults(result) }));
+      const nextStates: Record<string, BulkRowState> = {};
+      const toComplete: string[] = [];
+      for (const booking of remaining) {
+        if (needsStartIds.has(booking.id)) {
+          const started = await startBookingRow(booking.id);
+          if (!started) {
+            nextStates[booking.id] = 'error';
+            continue;
+          }
+        }
+        toComplete.push(booking.id);
+      }
+      if (toComplete.length > 0) {
+        const result = await bulkCompleteBookings(toComplete);
+        Object.assign(nextStates, mapBulkCompleteResults(result));
+      }
+      setRowStates((prev) => ({ ...prev, ...nextStates }));
       setShowConfirm(false);
     } catch (error) {
       debugError('Provider open-today bulk complete failed', error);
@@ -139,7 +178,9 @@ export default function BookingsOpenTodayScreen() {
             </View>
           ) : (
             openList.map((booking) => {
-              const closed = rowStates[booking.id] === 'completed';
+              const rowState = rowStates[booking.id];
+              const closed = rowState === 'completed';
+              const failed = rowState != null && rowState !== 'completed';
               const firstName = booking.client?.firstName ?? '';
               const lastNameInitial = booking.client?.lastName?.charAt(0);
               const clientName = `${firstName}${lastNameInitial ? ` ${lastNameInitial}.` : ''}`.trim();
@@ -166,6 +207,11 @@ export default function BookingsOpenTodayScreen() {
                     <View style={styles.doneRow}>
                       <Feather name="check-circle" size={fontSizes.lg} color={colors.green} />
                       <Text style={styles.doneText}>{t('ownerBookDone')}</Text>
+                    </View>
+                  ) : failed ? (
+                    <View style={styles.errorRow}>
+                      <Feather name="alert-circle" size={fontSizes.lg} color={colors.error} />
+                      <Text style={styles.errorRowText}>{t('errorUnknown')}</Text>
                     </View>
                   ) : (
                     <TouchableOpacity
@@ -278,6 +324,9 @@ const styles = StyleSheet.create({
 
   doneRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
   doneText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.sm, color: colors.green },
+
+  errorRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  errorRowText: { flex: 1, fontFamily: fonts.bodyMedium, fontSize: fontSizes.sm, color: colors.error },
 
   confirmCard: {
     gap: spacing.sm,

@@ -12,6 +12,8 @@ import {
   openTodayCount,
   bulkCompleteOutcome,
   mapBulkCompleteResults,
+  rowsNeedingStart,
+  staffMissingBookedServices,
 } from '../src/utils/teamOwnerBookings';
 import { TEAM_OWNER_BOOKINGS_TRANSLATIONS } from '../src/contexts/translations/teamOwnerBookings';
 import { BASE_TRANSLATIONS } from '../src/contexts/LanguageContext';
@@ -139,6 +141,45 @@ describe('T28 eligibleStaffForBooking', () => {
   });
 });
 
+describe('T28 staffMissingBookedServices', () => {
+  const staff: StaffLike[] = [
+    { id: 'st-amaka', isBookable: true, services: [{ id: 's-braids' }, { id: 's-cut' }] },
+    { id: 'st-nala', isBookable: true, services: [{ id: 's-cut' }] },
+    { id: 'st-fatou', isBookable: false, services: [{ id: 's-braids' }, { id: 's-cut' }] },
+    { id: 'st-kofi', isBookable: true, services: [{ id: 's-braids' }] },
+  ];
+
+  it('lists members who do not offer every booked service', () => {
+    const booking: BookingLike = { id: 'b1', services: [{ id: 's-braids' }, { id: 's-cut' }] };
+    expect(staffMissingBookedServices(booking, staff).map((s) => s.id)).toEqual(['st-nala', 'st-kofi']);
+  });
+
+  it('leaves out a not-bookable member who does offer the services', () => {
+    const booking: BookingLike = { id: 'b1', services: [{ id: 's-braids' }] };
+    expect(staffMissingBookedServices(booking, staff).map((s) => s.id)).toEqual(['st-nala']);
+  });
+
+  it('lists every member when the booking needs a service nobody offers', () => {
+    const booking: BookingLike = { id: 'b1', services: [{ id: 's-nails' }] };
+    expect(staffMissingBookedServices(booking, staff).map((s) => s.id)).toEqual([
+      'st-amaka',
+      'st-nala',
+      'st-fatou',
+      'st-kofi',
+    ]);
+  });
+
+  it('is empty when the booking carries no service ids', () => {
+    const booking: BookingLike = { id: 'b1', services: [] };
+    expect(staffMissingBookedServices(booking, staff)).toEqual([]);
+  });
+
+  it('keeps the input order', () => {
+    const booking: BookingLike = { id: 'b1', services: [{ id: 's-cut' }, { id: 's-braids' }] };
+    expect(staffMissingBookedServices(booking, staff).map((s) => s.id)).toEqual(['st-nala', 'st-kofi']);
+  });
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 4. Preselection + "Wunsch" mark (screens 10 + 12)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -245,6 +286,38 @@ describe('T28 openTodayBookings', () => {
 
   it('is 0 when nothing is open (banner hidden)', () => {
     expect(openTodayCount([{ id: 'completed', status: 'COMPLETED', scheduledDate: '2026-12-17', scheduledTime: '11:00' }], opts)).toBe(0);
+  });
+});
+
+describe('T28 rowsNeedingStart', () => {
+  it('returns only the still-confirmed rows', () => {
+    const rows: BookingLike[] = [
+      { id: 'a', status: 'CONFIRMED' },
+      { id: 'b', status: 'IN_PROGRESS' },
+      { id: 'c', status: 'CONFIRMED' },
+    ];
+    expect(rowsNeedingStart(rows).map((r) => r.id)).toEqual(['a', 'c']);
+  });
+
+  it('needs no start for an in-progress row', () => {
+    expect(rowsNeedingStart([{ id: 'a', status: 'IN_PROGRESS' }])).toEqual([]);
+  });
+
+  it('needs no start for a completed row', () => {
+    expect(rowsNeedingStart([{ id: 'a', status: 'COMPLETED' }])).toEqual([]);
+  });
+
+  it('keeps the input order', () => {
+    const rows: BookingLike[] = [
+      { id: 'a', status: 'IN_PROGRESS' },
+      { id: 'b', status: 'CONFIRMED' },
+      { id: 'c', status: 'CONFIRMED' },
+    ];
+    expect(rowsNeedingStart(rows).map((r) => r.id)).toEqual(['b', 'c']);
+  });
+
+  it('is empty for an empty list', () => {
+    expect(rowsNeedingStart([])).toEqual([]);
   });
 });
 

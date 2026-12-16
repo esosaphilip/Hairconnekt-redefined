@@ -19,6 +19,7 @@ import {
   eligibleStaffForBooking,
   isRequestedWish,
   preselectStaffId,
+  staffMissingBookedServices,
 } from '@/utils/teamOwnerBookings';
 import { ReassignSheet } from '@/components/team/owner/ReassignSheet';
 
@@ -524,9 +525,9 @@ export default function BookingRequestScreen() {
           displayName: member.displayName,
           isOwner: member.isOwner,
         }))}
-        excludedNames={staffList
-          .filter((member) => !eligibleStaff.some((eligible) => eligible.id === member.id))
-          .map((member) => member.displayName)}
+        excludedNames={staffMissingBookedServices(booking, staffList).map(
+          (member) => member.displayName,
+        )}
         currentStaffId={selectedStaffId}
         applying={false}
         errorMessage={personError}
