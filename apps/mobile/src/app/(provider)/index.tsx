@@ -13,6 +13,7 @@ import { debugError } from '@/utils/logger';
 import { getBookingLocation } from '@/utils/bookingLocation';
 import { useSetupStatus } from '../../hooks/useSetupStatus';
 import { buildSetupChecklist } from '@/utils/teamOwner';
+import { openTodayCount } from '@/utils/teamOwnerBookings';
 import { workingDaysLabel } from '@/utils/teamFormat';
 import type { StaffScheduleDay } from '@/types/team';
 
@@ -264,6 +265,12 @@ export default function ProviderDashboardScreen() {
     { key: 'staff', title: t('teamChecklistRowTeam'), sub: teamSub, route: '/(provider)/team' },
   ];
 
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const openTodayCountValue = openTodayCount(todayBookings, {
+    today: `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`,
+    now: `${pad(now.getHours())}:${pad(now.getMinutes())}`,
+  });
+
   return (
     <SafeAreaView style={styles.safeContainer}>
       {/* Header */}
@@ -331,6 +338,23 @@ export default function ProviderDashboardScreen() {
             })}
             <Text style={styles.checklistFooter}>{t('teamChecklistFooter')}</Text>
           </View>
+        )}
+
+        {/* Screen 13 — „Noch offen von heute" banner (all providers) */}
+        {openTodayCountValue > 0 && (
+          <TouchableOpacity
+            style={styles.openTodayBanner}
+            onPress={() => router.push('/(provider)/bookings-open-today' as any)}
+            accessibilityRole="button"
+          >
+            <View style={styles.openTodayIcon}>
+              <Feather name="bell" size={fontSizes.xl} color={colors.primary} />
+            </View>
+            <Text style={styles.openTodayText}>
+              {t('ownerBookOpenBanner').replace('{n}', String(openTodayCountValue))}
+            </Text>
+            <Feather name="chevron-right" size={fontSizes.lg} color={colors.primary} />
+          </TouchableOpacity>
         )}
 
         {/* Grace Period Banner */}
@@ -703,4 +727,23 @@ const styles = StyleSheet.create({
     lineHeight: fontSizes.sm + spacing.xs,
     color: colors.textSecondary,
   },
+
+  openTodayBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    backgroundColor: colors.primaryLight,
+    borderRadius: borderRadius.md,
+    padding: spacing.md,
+    marginBottom: spacing.lg,
+  },
+  openTodayIcon: {
+    width: layout.iconButton,
+    height: layout.iconButton,
+    borderRadius: borderRadius.sm,
+    backgroundColor: colors.background,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  openTodayText: { flex: 1, fontFamily: fonts.bodyBold, fontSize: fontSizes.sm, color: colors.primary },
 });

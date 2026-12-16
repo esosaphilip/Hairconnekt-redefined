@@ -34,6 +34,13 @@ import { getBookingLocation } from '@/utils/bookingLocation';
 import { openDirections } from '@/utils/openDirections';
 import { cancellationWindowHours, isInsideCancellationWindow } from '@/utils/cancellationWindow';
 import { sheetKeyboardProps } from '@/utils/sheetKeyboard';
+import { useSetupStatus } from '@/hooks/useSetupStatus';
+import { listStaff, reassignBookingStaff } from '@/services/teamService';
+import type { Staff } from '@/types/team';
+import { parseTeamError } from '@/utils/teamErrors';
+import { eligibleStaffForBooking, staffMissingBookedServices } from '@/utils/teamOwnerBookings';
+import { InitialsAvatar } from '@/components/team/owner/InitialsAvatar';
+import { ReassignSheet } from '@/components/team/owner/ReassignSheet';
 
 type BackendCancelReason = 'Krank' | 'Notfall' | 'Sonstiges';
 
@@ -79,6 +86,8 @@ type ProviderAppointment = {
   };
   client?: BookingClient;
   services?: BookingServiceItem[];
+  staff?: { id: string; displayName?: string | null } | null;
+  requestedStaffId?: string | null;
   provider?: {
     cancellationPolicy?: unknown;
     street?: string | null;
@@ -108,6 +117,11 @@ export default function ProviderAppointmentDetailScreen() {
   const [cancelNotes, setCancelNotes] = useState('');
   const [isCancelling, setIsCancelling] = useState(false);
   const [now, setNow] = useState<Date>(new Date());
+  const setup = useSetupStatus();
+  const [staffList, setStaffList] = useState<Staff[]>([]);
+  const [showReassignSheet, setShowReassignSheet] = useState(false);
+  const [isReassigning, setIsReassigning] = useState(false);
+  const [reassignError, setReassignError] = useState<string | null>(null);
 
   useFocusEffect(
     React.useCallback(() => {
@@ -120,6 +134,26 @@ export default function ProviderAppointmentDetailScreen() {
     const interval = setInterval(() => setNow(new Date()), 30 * 1000);
     return () => clearInterval(interval);
   }, []);
+
+  // Team mode only: members used to offer the reassign sheet.
+  useEffect(() => {
+    if (!setup.teamMode) {
+      setStaffList([]);
+      return;
+    }
+    let active = true;
+    (async () => {
+      try {
+        const staff = await listStaff();
+        if (active) setStaffList(Array.isArray(staff) ? staff : []);
+      } catch (error) {
+        debugError('Provider appointment staff load failed', error);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [setup.teamMode]);
 
   const canStartAppointment = useCallback((b: ProviderAppointment | null): boolean => {
     if (!b?.scheduledDate || !b?.scheduledTime) return false;
@@ -234,6 +268,22 @@ export default function ProviderAppointmentDetailScreen() {
     }
   };
 
+  const handleReassign = async (staffId: string) => {
+    try {
+      setIsReassigning(true);
+      setReassignError(null);
+      await reassignBookingStaff(bookingId, staffId);
+      setShowReassignSheet(false);
+      fetchBookingDetails();
+    } catch (error) {
+      debugError('Provider appointment reassign failed', error);
+      // Keep the sheet open so the owner can pick someone else.
+      setReassignError(parseTeamError(error).message);
+    } finally {
+      setIsReassigning(false);
+    }
+  };
+
   const declineBooking = () => {
     Alert.alert(
       t('bookingRequestDeclineTitle'),
@@ -330,7 +380,7 @@ export default function ProviderAppointmentDetailScreen() {
       <SafeAreaView style={styles.safeContainer}>
         <View style={styles.header}>
           <TouchableOpacity
-            onPress={() => router.back()}
+            onPress={() => router.replace('/(provider)/calendar')}
             accessibilityRole="button"
             accessibilityLabel={t('back')}
           >
@@ -346,11 +396,13 @@ export default function ProviderAppointmentDetailScreen() {
     );
   }
 
+  const eligibleStaff = setup.teamMode ? eligibleStaffForBooking(booking, staffList) : [];
+
   return (
     <SafeAreaView style={styles.safeContainer}>
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/calendar')}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >
@@ -520,6 +572,33 @@ export default function ProviderAppointmentDetailScreen() {
 
         </View>
 
+        {/* Team member (team mode only) */}
+        {setup.teamMode && booking.staff?.displayName ? (
+          <View style={styles.personRow}>
+            <InitialsAvatar name={booking.staff.displayName} size={40} />
+            <View style={styles.personInfo}>
+              <Text style={styles.personLabel} numberOfLines={1}>
+                {t('ownerBookPersonChosenBy').replace('{name}', booking.client?.firstName ?? '')}
+              </Text>
+              <Text style={styles.personName} numberOfLines={1}>
+                {booking.staff.displayName}
+              </Text>
+            </View>
+            {(bookingStatus(booking.status) === 'pending' || bookingStatus(booking.status) === 'confirmed') && (
+              <TouchableOpacity
+                style={styles.personChangeLink}
+                onPress={() => {
+                  setReassignError(null);
+                  setShowReassignSheet(true);
+                }}
+                accessibilityRole="button"
+              >
+                <Text style={styles.personChangeLinkText}>{t('ownerBookChangePerson')}</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        ) : null}
+
       </ScrollView>
 
       {/* Action Buttons Footer */}
@@ -677,6 +756,37 @@ export default function ProviderAppointmentDetailScreen() {
           </View>
         </TouchableWithoutFeedback>
       </Modal>
+
+      <ReassignSheet
+        visible={showReassignSheet}
+        clientName={`${booking.client?.firstName ?? ''} ${booking.client?.lastName?.charAt(0) ?? ''}.`.trim()}
+        clientFirstName={booking.client?.firstName ?? ''}
+        serviceLabel={(booking.services ?? []).map((service) => service.name).join(', ')}
+        dateLabel={new Date(booking.scheduledDate).toLocaleDateString(locale, {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        })}
+        timeRange={formatBookingTime(booking.scheduledTime, lang)}
+        requestedStaffName={
+          booking.requestedStaffId
+            ? staffList.find((member) => member.id === booking.requestedStaffId)?.displayName ?? null
+            : null
+        }
+        people={eligibleStaff.map((member) => ({
+          id: member.id,
+          displayName: member.displayName,
+          isOwner: member.isOwner,
+        }))}
+        excludedNames={staffMissingBookedServices(booking, staffList).map(
+          (member) => member.displayName,
+        )}
+        currentStaffId={booking.staff?.id ?? null}
+        applying={isReassigning}
+        errorMessage={reassignError}
+        onApply={handleReassign}
+        onClose={() => setShowReassignSheet(false)}
+      />
 
     </SafeAreaView>
   );
@@ -868,4 +978,24 @@ const styles = StyleSheet.create({
     fontSize: fontSizes.md,
     color: colors.background,
   },
+
+  personRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    padding: spacing.md,
+    backgroundColor: colors.surfaceCard,
+    borderRadius: borderRadius.md,
+    marginBottom: spacing.lg,
+    ...shadows.card,
+  },
+  personInfo: { flex: 1 },
+  personLabel: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary, marginBottom: spacing.xxxs },
+  personName: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.textPrimary },
+  personChangeLink: {
+    minHeight: layout.iconButton + spacing.xxs,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.sm,
+  },
+  personChangeLinkText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.primary },
 });

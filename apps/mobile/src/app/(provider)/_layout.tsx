@@ -96,6 +96,7 @@ export default function ProviderLayout() {
       <Tabs.Screen name="team/new"               options={{ href: null }} />
       <Tabs.Screen name="team/[id]"              options={{ href: null }} />
       <Tabs.Screen name="team/absence"           options={{ href: null }} />
+      <Tabs.Screen name="bookings-open-today"    options={{ href: null }} />
     </Tabs>
     </GroupGuardGate>
   );
