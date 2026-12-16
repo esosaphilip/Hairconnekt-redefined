@@ -11,6 +11,16 @@ import { ApiError, apiJson } from '@/services/apiClient';
 import { mapHttpError } from '@/utils/error-messages';
 import { openPhoneCall } from '@/utils/phone-call';
 import { getBookingLocation } from '@/utils/bookingLocation';
+import { useSetupStatus } from '@/hooks/useSetupStatus';
+import { acceptBooking, listStaff } from '@/services/teamService';
+import type { Staff } from '@/types/team';
+import { parseTeamError } from '@/utils/teamErrors';
+import {
+  eligibleStaffForBooking,
+  isRequestedWish,
+  preselectStaffId,
+} from '@/utils/teamOwnerBookings';
+import { ReassignSheet } from '@/components/team/owner/ReassignSheet';
 
 type BookingParticipant = {
   id: string;
@@ -46,6 +56,8 @@ type BookingDetail = {
   client: BookingParticipant;
   address?: BookingAddress;
   services?: BookingServiceItem[];
+  staff?: { id: string; displayName?: string | null } | null;
+  requestedStaffId?: string | null;
 };
 
 type BookingDetailResponse = BookingDetail | { data?: BookingDetail };
@@ -62,12 +74,47 @@ export default function BookingRequestScreen() {
   const [isAccepting, setIsAccepting] = useState(false);
   const [isDeclining, setIsDeclining] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const setup = useSetupStatus();
+  const [staffList, setStaffList] = useState<Staff[]>([]);
+  const [selectedStaffId, setSelectedStaffId] = useState<string | null>(null);
+  const [showPersonSheet, setShowPersonSheet] = useState(false);
+  const [personError, setPersonError] = useState<string | null>(null);
 
   useEffect(() => {
     if (bookingId) {
       loadBooking();
     }
   }, [bookingId]);
+
+  // Team mode only: the members who can take this request.
+  useEffect(() => {
+    if (!setup.teamMode) {
+      setStaffList([]);
+      return;
+    }
+    let active = true;
+    (async () => {
+      try {
+        const staff = await listStaff();
+        if (active) setStaffList(Array.isArray(staff) ? staff : []);
+      } catch (err) {
+        debugError('Provider booking request staff load failed', err);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [setup.teamMode]);
+
+  // Preselection: current assignment, else the client's wish, else none.
+  useEffect(() => {
+    if (!setup.teamMode || !booking) {
+      setSelectedStaffId(null);
+      return;
+    }
+    const eligible = eligibleStaffForBooking(booking, staffList);
+    setSelectedStaffId(preselectStaffId(booking, eligible.map((member) => member.id)));
+  }, [booking, staffList, setup.teamMode]);
 
   const extractBooking = (payload: BookingDetailResponse): BookingDetail | null =>
     'data' in payload ? payload.data ?? null : (payload as BookingDetail);
@@ -105,15 +152,22 @@ export default function BookingRequestScreen() {
   const handleAccept = async () => {
     try {
       setIsAccepting(true);
-      await apiJson<unknown>(`/bookings/${bookingId}/accept`, {
-        auth: true,
-        method: 'PATCH',
-      });
+      setPersonError(null);
+      await acceptBooking(
+        bookingId,
+        setup.teamMode && selectedStaffId ? { staffId: selectedStaffId } : {},
+      );
       router.replace(`/(provider)/appointments/${bookingId}`);
     } catch (err) {
       debugError('Provider booking accept failed', err);
-      Alert.alert(t('error'), getErrorMessage(err, t('errorUnknown')));
-      await loadBooking();
+      const parsed = parseTeamError(err);
+      if (parsed.code === 'NO_STAFF_AVAILABLE' || parsed.code === 'STAFF_NOT_AVAILABLE') {
+        // Keep the screen so the owner can pick another member.
+        setPersonError(parsed.message);
+      } else {
+        Alert.alert(t('error'), getErrorMessage(err, t('errorUnknown')));
+        await loadBooking();
+      }
     } finally {
       setIsAccepting(false);
     }
@@ -189,7 +243,7 @@ export default function BookingRequestScreen() {
     return (
       <SafeAreaView style={styles.centerContainer}>
         <Text style={styles.errorText}>{error || t('appointmentsNotFound')}</Text>
-        <TouchableOpacity style={styles.backButtonCenter} onPress={() => router.back()}>
+        <TouchableOpacity style={styles.backButtonCenter} onPress={() => router.replace('/(provider)/calendar')}>
           <Text style={styles.backButtonText}>{t('back')}</Text>
         </TouchableOpacity>
       </SafeAreaView>
@@ -203,6 +257,7 @@ export default function BookingRequestScreen() {
     year: 'numeric',
   });
   const timeStr = formatBookingTime(booking.scheduledTime, lang);
+  const eligibleStaff = setup.teamMode ? eligibleStaffForBooking(booking, staffList) : [];
   
   const getStatusBadge = () => {
     const s = bookingStatus(booking.status);
@@ -222,7 +277,7 @@ export default function BookingRequestScreen() {
     <SafeAreaView style={styles.safeContainer}>
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/calendar')}
           style={styles.backButton}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
@@ -353,6 +408,76 @@ export default function BookingRequestScreen() {
           </View>
         </View>
 
+        {/* TEAM PERSON (team mode only) */}
+        {setup.teamMode && (
+          <View style={styles.card}>
+            <View style={styles.personHeaderRow}>
+              <View style={styles.personHeaderTextWrap}>
+                <Text style={styles.cardTitle}>{t('ownerBookPersonLabel')}</Text>
+                <Text style={styles.personHint}>
+                  {booking.requestedStaffId ? t('ownerBookWishBadge') : t('ownerBookNoPreference')}
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={styles.personChangeBtn}
+                onPress={() => {
+                  setPersonError(null);
+                  setShowPersonSheet(true);
+                }}
+                accessibilityRole="button"
+              >
+                <Text style={styles.personChangeBtnText}>{t('ownerBookChangePerson')}</Text>
+              </TouchableOpacity>
+            </View>
+
+            {eligibleStaff.length === 0 ? (
+              <Text style={styles.personEmpty}>{t('ownerBookNoPreference')}</Text>
+            ) : (
+              <View accessibilityRole="radiogroup">
+                {eligibleStaff.map((member) => {
+                  const active = member.id === selectedStaffId;
+                  const wish = isRequestedWish(booking, member.id);
+                  return (
+                    <TouchableOpacity
+                      key={member.id}
+                      style={[styles.personRow, active && styles.personRowActive]}
+                      onPress={() => setSelectedStaffId(member.id)}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={member.displayName}
+                    >
+                      <View style={[styles.personRadio, active && styles.personRadioActive]}>
+                        {active ? <View style={styles.personRadioDot} /> : null}
+                      </View>
+                      <Text style={[styles.personName, active && styles.personNameActive]} numberOfLines={1}>
+                        {member.displayName}
+                      </Text>
+                      {wish ? <Text style={styles.personWish}>{t('ownerBookWishBadge')}</Text> : null}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            )}
+
+            {personError ? <Text style={styles.personErrorText}>{personError}</Text> : null}
+
+            {selectedStaffId
+              ? (() => {
+                  const chosen = eligibleStaff.find((member) => member.id === selectedStaffId);
+                  if (chosen?.isOwner) {
+                    return <Text style={styles.personNote}>{t('ownerBookEmailOwner')}</Text>;
+                  }
+                  return (
+                    <Text style={styles.personNote}>
+                      {t('ownerBookEmailOther').replace('{name}', chosen?.displayName ?? '')}{' '}
+                      {t('ownerBookClientSeesName').replace('{name}', booking.client?.firstName ?? '')}
+                    </Text>
+                  );
+                })()
+              : null}
+          </View>
+        )}
+
         {/* CLIENT NOTES */}
         {booking.clientNotes && (
           <View style={styles.notesCard}>
@@ -381,6 +506,37 @@ export default function BookingRequestScreen() {
           </View>
         )}
       </View>
+
+      <ReassignSheet
+        visible={showPersonSheet}
+        clientName={`${booking.client?.firstName ?? ''} ${booking.client?.lastName?.charAt(0) ?? ''}.`.trim()}
+        clientFirstName={booking.client?.firstName ?? ''}
+        serviceLabel={(booking.services ?? []).map((service) => service.name).join(', ')}
+        dateLabel={dateStr}
+        timeRange={timeStr}
+        requestedStaffName={
+          booking.requestedStaffId
+            ? staffList.find((member) => member.id === booking.requestedStaffId)?.displayName ?? null
+            : null
+        }
+        people={eligibleStaff.map((member) => ({
+          id: member.id,
+          displayName: member.displayName,
+          isOwner: member.isOwner,
+        }))}
+        excludedNames={staffList
+          .filter((member) => !eligibleStaff.some((eligible) => eligible.id === member.id))
+          .map((member) => member.displayName)}
+        currentStaffId={selectedStaffId}
+        applying={false}
+        errorMessage={personError}
+        onApply={(staffId) => {
+          setSelectedStaffId(staffId);
+          setPersonError(null);
+          setShowPersonSheet(false);
+        }}
+        onClose={() => setShowPersonSheet(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -530,4 +686,46 @@ const styles = StyleSheet.create({
   statusCardText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.sm },
   statusCardTextConfirmed: { color: colors.green },
   statusCardTextCancelled: { color: colors.error },
+
+  personHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
+  personHeaderTextWrap: { flex: 1, marginRight: spacing.sm },
+  personHint: { fontFamily: fonts.body, fontSize: fontSizes.xs, color: colors.textSecondary, marginTop: -spacing.xs, marginBottom: spacing.md },
+  personChangeBtn: {
+    minHeight: layout.iconButton + spacing.xxs,
+    paddingHorizontal: spacing.md,
+    borderRadius: borderRadius.sm,
+    backgroundColor: colors.primaryLight,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  personChangeBtnText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.sm, color: colors.primary },
+  personEmpty: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textTertiary, marginBottom: spacing.sm },
+  personRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: layout.inputHeight + spacing.xxs,
+    paddingHorizontal: spacing.md,
+    borderRadius: borderRadius.sm,
+    borderWidth: spacing.unit,
+    borderColor: colors.border,
+    backgroundColor: colors.background,
+    marginBottom: spacing.sm,
+  },
+  personRowActive: { borderColor: colors.primary, backgroundColor: colors.primaryLight },
+  personRadio: {
+    width: spacing.lg,
+    height: spacing.lg,
+    borderRadius: borderRadius.full,
+    borderWidth: spacing.unit + spacing.xxxs,
+    borderColor: colors.borderStrong,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  personRadioActive: { borderColor: colors.coral },
+  personRadioDot: { width: spacing.sm, height: spacing.sm, borderRadius: borderRadius.full, backgroundColor: colors.coral },
+  personName: { flex: 1, fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textPrimary, marginLeft: spacing.sm },
+  personNameActive: { color: colors.primary },
+  personWish: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.xs, color: colors.coral, marginLeft: spacing.xs },
+  personErrorText: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.error, marginBottom: spacing.sm },
+  personNote: { fontFamily: fonts.body, fontSize: fontSizes.xs, color: colors.textSecondary, marginTop: spacing.xs },
 });

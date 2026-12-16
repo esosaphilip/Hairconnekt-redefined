@@ -572,8 +572,13 @@ describe('T25 translation files: wired, no overlapping keys', () => {
     }
   });
 
-  it('teamOwnerBookings is intentionally empty in M0 (copy comes from the design later)', () => {
-    expect(Object.keys(TEAM_OWNER_BOOKINGS_TRANSLATIONS)).toEqual([]);
+  it('teamOwnerBookings carries the M2 design copy (HAI-43 filled the M0 placeholder)', () => {
+    const keys = keysOf(TEAM_OWNER_BOOKINGS_TRANSLATIONS);
+    expect(keys.length).toBeGreaterThan(0);
+    for (const entry of Object.values(TEAM_OWNER_BOOKINGS_TRANSLATIONS)) {
+      expect(entry.de.length).toBeGreaterThan(0);
+      expect(entry.en.length).toBeGreaterThan(0);
+    }
   });
 
   it('teamClient carries the M3 design copy (HAI-31 filled the M0 placeholder)', () => {
