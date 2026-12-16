@@ -118,7 +118,7 @@ export default function ProviderServicesListScreen() {
       <View style={styles.topBar}>
         <TouchableOpacity
           style={styles.backBtn}
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/profile')}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

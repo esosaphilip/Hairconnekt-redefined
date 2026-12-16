@@ -153,7 +153,7 @@ export default function EditProfileScreen() {
         timeoutMs: 20000,
       });
 
-      router.back();
+      router.replace('/(provider)/profile');
     } catch (error: any) {
       setErrorAction('save');
       setErrorStatus(error?.status ?? error?.response?.status);
@@ -261,7 +261,7 @@ export default function EditProfileScreen() {
       {/* Header */}
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/profile')}
           style={styles.headerButton}
           accessibilityRole="button"
           accessibilityLabel={t('back')}

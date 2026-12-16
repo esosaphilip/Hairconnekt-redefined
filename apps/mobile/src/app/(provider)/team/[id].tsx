@@ -288,7 +288,7 @@ export default function OwnerTeamEditScreen() {
       setErrorVisible(false);
       const payload = buildUpdateStaffPayload(member, values);
       await updateStaff(member.id, payload);
-      router.back();
+      router.replace('/(provider)/team');
     } catch (err) {
       const parsed = parseTeamError(err);
       setErrorMessage(parsed.message);
@@ -311,7 +311,7 @@ export default function OwnerTeamEditScreen() {
       setRemoving(true);
       setErrorVisible(false);
       await deleteStaff(member.id);
-      router.back();
+      router.replace('/(provider)/team');
     } catch (err) {
       const parsed = parseTeamError(err);
       if (parsed.code === 'STAFF_HAS_FUTURE_BOOKINGS') {
@@ -341,7 +341,7 @@ export default function OwnerTeamEditScreen() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.back()}
+          onPress={() => router.replace('/(provider)/team')}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

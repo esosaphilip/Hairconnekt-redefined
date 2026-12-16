@@ -190,6 +190,8 @@ export type BookingStepRoute = 'services' | 'staff' | 'datetime' | 'details';
 export interface BookingStepPathInput extends BookingDetailsPathInput {
   /** True when nobody in the team offers the services (staff step screen 18). */
   noneOffers?: boolean;
+  /** Cache-buster so returning to the date & time step re-loads the slots (BUG-113). */
+  refresh?: string;
 }
 
 /**
@@ -214,6 +216,7 @@ export function buildBookingStepPath(
   if (input.totalSteps) params.set('totalSteps', String(input.totalSteps));
   if (input.serviceNames) params.set('serviceNames', input.serviceNames);
   if (input.totalDuration) params.set('totalDuration', input.totalDuration);
+  if (input.refresh) params.set('refresh', input.refresh);
   if (step === 'staff') params.set('noneOffers', input.noneOffers ? '1' : '0');
   const query = params.toString();
   return `/(client)/booking/${step}${query ? '?' + query : ''}`;
