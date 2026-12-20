@@ -909,4 +909,69 @@ describe('T29: 1.0.7 auto-accept — provider setting, confirm at create, idempo
     ).length;
     expect(after).toBe(before);
   }));
+
+  // ═════════════════════════ HAI-55 — no service on a booking ═════════════════════
+
+  it('26. create with an empty serviceIds is rejected (auto-accept ON), nothing is stored', runTest(async () => {
+    const { provider } = await classicProvider();
+    await setAutoAccept(provider.id, true);
+    const { token } = await createTestClient(ctx.dataSource);
+
+    const res = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    });
+    expect(res.status).toBe(400);
+
+    // No booking (and therefore no revealed address) was created.
+    expect(await ctx.dataSource.getRepository(Booking).count()).toBe(0);
+  }));
+
+  it('27. create with an empty serviceIds is rejected (auto-accept OFF), nothing is stored', runTest(async () => {
+    const { provider } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+
+    const res = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    });
+    expect(res.status).toBe(400);
+
+    expect(await ctx.dataSource.getRepository(Booking).count()).toBe(0);
+  }));
+
+  it('28. rescheduling a zero-service booking does not auto-confirm it (stays PENDING)', runTest(async () => {
+    const { provider, services } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+
+    const created = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.PENDING);
+
+    // A legacy booking that lost its service association.
+    await ctx.dataSource.query('DELETE FROM booking_services WHERE "bookingsId" = $1', [
+      created.body.booking.id,
+    ]);
+
+    await setAutoAccept(provider.id, true);
+    const moved = await reschedule(token, created.body.booking.id, {
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+    }).expect(200);
+    expect(moved.body.status).toBe(BookingStatus.PENDING);
+
+    const row = await bookingRow(created.body.booking.id);
+    expect(row.status).toBe(BookingStatus.PENDING);
+  }));
 });

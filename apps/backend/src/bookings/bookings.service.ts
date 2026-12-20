@@ -1254,13 +1254,17 @@ export class BookingsService {
           booking.scheduledDate = dto.scheduledDate;
           booking.scheduledTime = dto.scheduledTime;
 
-          // HAI-54 #2: auto-confirm only when every service on the booking still belongs to
-          // this provider and is active. A legacy booking holding a foreign or deactivated
-          // service falls back to today's PENDING so the owner decides.
-          const servicesBookable = (initialBooking.services ?? []).every(
-            (service) =>
-              service.providerId === initialBooking.providerId && service.isActive,
-          );
+          // HAI-54 #2 / HAI-55: auto-confirm only when the booking still has at least one
+          // service and every service belongs to this provider and is active. A booking with
+          // no service at all (`every` is vacuously true for an empty list) — or holding a
+          // foreign or deactivated service — falls back to today's PENDING so the owner decides.
+          const bookingServices = initialBooking.services ?? [];
+          const servicesBookable =
+            bookingServices.length > 0 &&
+            bookingServices.every(
+              (service) =>
+                service.providerId === initialBooking.providerId && service.isActive,
+            );
 
           if (initialBooking.provider?.autoAcceptBookings === true && servicesBookable) {
             // Spec 1.0.7 §3.3: an auto-accept provider keeps the moved booking CONFIRMED,
