@@ -7,6 +7,7 @@ import {
   getProviders,
   rejectProvider,
   revokeProviderIdentity,
+  setProviderAutoAccept,
   suspendProvider,
   verifyProviderIdentity,
   type AdminProvider,
@@ -46,6 +47,7 @@ export default function Providers() {
   const [promptSuspend, setPromptSuspend] = useState<string | null>(null);
   const [alertError, setAlertError] = useState<{ title: string; message: string } | null>(null);
   const [identityBusy, setIdentityBusy] = useState(false);
+  const [autoAcceptBusy, setAutoAcceptBusy] = useState(false);
   const [teamLoading, setTeamLoading] = useState(false);
   const [teamError, setTeamError] = useState(false);
 
@@ -205,6 +207,24 @@ export default function Providers() {
   const refreshSelectedProvider = async (id: string) => {
     const fresh = await getProviderById(id);
     setSelectedProvider(fresh);
+  };
+
+  // HAI-51: toggle auto-accept for a provider, then reload the detail so the
+  // checkbox reflects the persisted value.
+  const handleSetAutoAccept = async (id: string, enabled: boolean) => {
+    setAutoAcceptBusy(true);
+    try {
+      await setProviderAutoAccept(id, enabled);
+      toast.success(
+        enabled ? 'Auto-Annahme aktiviert.' : 'Auto-Annahme deaktiviert.',
+      );
+      await refreshSelectedProvider(id);
+      await refreshAfterMutation();
+    } catch (err: unknown) {
+      setAlertError({ title: 'Änderung fehlgeschlagen', message: formatApiError(err) });
+    } finally {
+      setAutoAcceptBusy(false);
+    }
   };
 
   const handleVerifyIdentity = async (
@@ -652,6 +672,30 @@ export default function Providers() {
                     ? `18+ bestätigt: Ja (${formatDeDate(selectedProvider.ageConfirmedAt)})`
                     : '18+ bestätigt: Nein (ältere App-Version oder nicht angehakt)'}
                 </p>
+              </div>
+
+              <div style={{ gridColumn: '1 / -1' }}>
+                <h3
+                  style={{
+                    fontSize: '0.875rem',
+                    color: 'var(--text-muted)',
+                    textTransform: 'uppercase',
+                    marginBottom: '0.5rem',
+                  }}
+                >
+                  Buchungen
+                </h3>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={selectedProvider.autoAcceptBookings === true}
+                    onChange={(e) =>
+                      void handleSetAutoAccept(selectedProvider.id, e.target.checked)
+                    }
+                    disabled={autoAcceptBusy}
+                  />
+                  <span>Buchungen automatisch annehmen („Sofort buchbar“)</span>
+                </label>
               </div>
 
               {(teamLoading ||

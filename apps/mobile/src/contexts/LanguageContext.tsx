@@ -5,6 +5,7 @@ import { tokenStorage } from '@/utils/token-storage';
 import { TEAM_OWNER_TRANSLATIONS } from './translations/teamOwner';
 import { TEAM_OWNER_BOOKINGS_TRANSLATIONS } from './translations/teamOwnerBookings';
 import { TEAM_CLIENT_TRANSLATIONS } from './translations/teamClient';
+import { AUTO_ACCEPT_TRANSLATIONS } from './translations/autoAccept';
 
 // ─── Base translation dictionary ──────────────────────────────────────────────
 // Add every user-facing string here. Key = constant identifier.
@@ -902,6 +903,7 @@ export const TRANSLATIONS = {
   ...TEAM_OWNER_TRANSLATIONS,
   ...TEAM_OWNER_BOOKINGS_TRANSLATIONS,
   ...TEAM_CLIENT_TRANSLATIONS,
+  ...AUTO_ACCEPT_TRANSLATIONS,
 } as const;
 
 export type TranslationKey = keyof typeof TRANSLATIONS;

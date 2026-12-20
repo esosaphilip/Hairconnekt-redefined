@@ -4,6 +4,7 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { colors, fonts, fontSizes, spacing, shadows, borderRadius, layout } from '../../../theme';
 import { bookingStatus, bookingStatusLabel } from '../../../utils/booking-status';
+import { ownerRequestConfirmedCopyKey } from '../../../utils/autoAccept';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { formatAmount, formatBookingTime } from '@/utils/format';
 import { debugError } from '@/utils/logger';
@@ -502,7 +503,7 @@ export default function BookingRequestScreen() {
         ) : (
           <View style={[styles.statusCard, bookingStatus(booking.status) === 'confirmed' ? styles.statusCardConfirmed : styles.statusCardCancelled]}>
             <Text style={[styles.statusCardText, bookingStatus(booking.status) === 'confirmed' ? styles.statusCardTextConfirmed : styles.statusCardTextCancelled]}>
-              {bookingStatus(booking.status) === 'confirmed' ? t('bookingRequestConfirmed') : t('bookingRequestDeclined')}
+              {bookingStatus(booking.status) === 'confirmed' ? t(ownerRequestConfirmedCopyKey(booking.status)) : t('bookingRequestDeclined')}
             </Text>
           </View>
         )}
