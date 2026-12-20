@@ -6,13 +6,19 @@ import {
   eligibleStaffForBooking,
   preselectStaffId,
   isRequestedWish,
+  personRowLabelKey,
   bookingDurationMinutes,
   bookingEndMinutes,
   openTodayBookings,
   openTodayCount,
+  berlinNow,
+  rowsNeedingStart,
+  chunkBookingIds,
+  hasMoreBookings,
+  readBookingsPage,
+  BOOKINGS_PAGE_LIMIT,
   bulkCompleteOutcome,
   mapBulkCompleteResults,
-  rowsNeedingStart,
   staffMissingBookedServices,
 } from '../src/utils/teamOwnerBookings';
 import { TEAM_OWNER_BOOKINGS_TRANSLATIONS } from '../src/contexts/translations/teamOwnerBookings';
@@ -189,6 +195,16 @@ describe('T28 preselectStaffId', () => {
     expect(preselectStaffId(booking, ['st-amaka', 'st-nala'])).toBe('st-amaka');
   });
 
+  it('ignores a current assignment that is not eligible', () => {
+    const booking: BookingLike = { id: 'b1', staff: { id: 'st-fatou' }, requestedStaffId: null };
+    expect(preselectStaffId(booking, ['st-amaka'])).toBeNull();
+  });
+
+  it('falls back to the eligible request when the current assignment is not eligible', () => {
+    const booking: BookingLike = { id: 'b1', staff: { id: 'st-fatou' }, requestedStaffId: 'st-nala' };
+    expect(preselectStaffId(booking, ['st-nala'])).toBe('st-nala');
+  });
+
   it('falls back to the requested person when there is no assignment', () => {
     const booking: BookingLike = { id: 'b1', staff: null, requestedStaffId: 'st-nala' };
     expect(preselectStaffId(booking, ['st-amaka', 'st-nala'])).toBe('st-nala');
@@ -219,6 +235,31 @@ describe('T28 isRequestedWish', () => {
   it('does not mark anyone when the client gave no preference', () => {
     const booking: BookingLike = { id: 'b1', requestedStaffId: null };
     expect(isRequestedWish(booking, 'st-amaka')).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4b. Appointment-detail person row label (screen 11)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T28 personRowLabelKey', () => {
+  it('uses the "chosen by" label when the client asked for the assigned person', () => {
+    const booking: BookingLike = { id: 'b1', staff: { id: 'st-amaka' }, requestedStaffId: 'st-amaka' };
+    expect(personRowLabelKey(booking)).toBe('ownerBookPersonChosenBy');
+  });
+
+  it('uses the neutral label for an automatic assignment (no request)', () => {
+    const booking: BookingLike = { id: 'b1', staff: { id: 'st-amaka' }, requestedStaffId: null };
+    expect(personRowLabelKey(booking)).toBe('ownerBookPersonLabel');
+  });
+
+  it('uses the neutral label when the request points at a different person', () => {
+    const booking: BookingLike = { id: 'b1', staff: { id: 'st-amaka' }, requestedStaffId: 'st-nala' };
+    expect(personRowLabelKey(booking)).toBe('ownerBookPersonLabel');
+  });
+
+  it('uses the neutral label when no person is assigned yet', () => {
+    const booking: BookingLike = { id: 'b1', staff: null, requestedStaffId: 'st-nala' };
+    expect(personRowLabelKey(booking)).toBe('ownerBookPersonLabel');
   });
 });
 
@@ -356,6 +397,99 @@ describe('T28 mapBulkCompleteResults', () => {
 
   it('returns an empty map for an empty result', () => {
     expect(mapBulkCompleteResults({ results: [] })).toEqual({});
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6b. Berlin "today"/"now" (screens 13 + Home banner) — matches the backend
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T28 berlinNow', () => {
+  it('formats a winter instant in Europe/Berlin (UTC+1)', () => {
+    // 13:00 UTC on 17 Dec = 14:00 in Berlin.
+    expect(berlinNow(new Date('2026-12-17T13:00:00Z'))).toEqual({
+      today: '2026-12-17',
+      now: '14:00',
+    });
+  });
+
+  it('formats a summer instant in Europe/Berlin (UTC+2)', () => {
+    // 22:30 UTC on 1 Jul = 00:30 on 2 Jul in Berlin (day rolls over).
+    expect(berlinNow(new Date('2026-07-01T22:30:00Z'))).toEqual({
+      today: '2026-07-02',
+      now: '00:30',
+    });
+  });
+
+  it('uses the Berlin day even when the host clock is a different day', () => {
+    // 23:30 UTC on 31 Dec = 00:30 on 1 Jan in Berlin.
+    expect(berlinNow(new Date('2026-12-31T23:30:00Z')).today).toBe('2027-01-01');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6c. Pagination + bulk-complete chunking (screens 13 + Home banner)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('T28 chunkBookingIds', () => {
+  it('keeps every id in a single chunk when there are at most 50', () => {
+    const ids = Array.from({ length: 50 }, (_, i) => `b${i}`);
+    expect(chunkBookingIds(ids)).toEqual([ids]);
+  });
+
+  it('splits ids into backend-sized chunks of at most 50', () => {
+    const ids = Array.from({ length: 120 }, (_, i) => `b${i}`);
+    const chunks = chunkBookingIds(ids);
+    expect(chunks.map((c) => c.length)).toEqual([50, 50, 20]);
+    expect(chunks.flat()).toEqual(ids);
+  });
+
+  it('returns no chunk for an empty list', () => {
+    expect(chunkBookingIds([])).toEqual([]);
+  });
+});
+
+describe('T28 hasMoreBookings', () => {
+  it('is true while pages remain', () => {
+    expect(hasMoreBookings({ page: 1, limit: 50, total: 120 })).toBe(true);
+    expect(hasMoreBookings({ page: 2, limit: 50, total: 120 })).toBe(true);
+  });
+
+  it('is false on the last page', () => {
+    expect(hasMoreBookings({ page: 3, limit: 50, total: 120 })).toBe(false);
+    expect(hasMoreBookings({ page: 1, limit: 50, total: 50 })).toBe(false);
+  });
+
+  it('is false when there is nothing to load', () => {
+    expect(hasMoreBookings({ page: 1, limit: 50, total: 0 })).toBe(false);
+  });
+});
+
+describe('T28 readBookingsPage', () => {
+  it('reads rows and total from the flat paginated body', () => {
+    const res = { data: [{ id: 'a' }, { id: 'b' }], total: 120, page: 1, limit: 50 };
+    expect(readBookingsPage<{ id: string }>(res)).toEqual({
+      rows: [{ id: 'a' }, { id: 'b' }],
+      total: 120,
+    });
+  });
+
+  it('reads rows and total from the wrapped body', () => {
+    const res = { data: { data: [{ id: 'a' }], total: 51, page: 1, limit: 50 } };
+    expect(readBookingsPage<{ id: string }>(res)).toEqual({ rows: [{ id: 'a' }], total: 51 });
+  });
+
+  it('reads a bare array body without a total', () => {
+    expect(readBookingsPage<{ id: string }>([{ id: 'a' }])).toEqual({
+      rows: [{ id: 'a' }],
+      total: null,
+    });
+  });
+
+  it('returns an empty page for an unexpected body', () => {
+    expect(readBookingsPage(null)).toEqual({ rows: [], total: null });
+  });
+
+  it('uses the backend max page size', () => {
+    expect(BOOKINGS_PAGE_LIMIT).toBe(50);
   });
 });
 

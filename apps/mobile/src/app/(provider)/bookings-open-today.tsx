@@ -3,7 +3,7 @@
 // In-app list of today's CONFIRMED/IN_PROGRESS bookings that already ended, so the
 // owner can close them (clients can only review after „Abschließen"). There is no
 // backend no-show endpoint, so the design's „Nicht erschienen" button is omitted.
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,13 +17,23 @@ import {
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { colors, fonts, fontSizes, spacing, borderRadius, shadows, layout } from '../../theme';
+import { GermanErrorBanner } from '../../components/GermanErrorBanner';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { apiFetch, apiJson } from '@/services/apiClient';
 import { debugError } from '@/utils/logger';
 import { formatBookingTime } from '@/utils/format';
 import { useSetupStatus } from '@/hooks/useSetupStatus';
 import { bulkCompleteBookings } from '@/services/teamService';
-import { openTodayBookings, mapBulkCompleteResults, rowsNeedingStart } from '@/utils/teamOwnerBookings';
+import {
+  BOOKINGS_PAGE_LIMIT,
+  berlinNow,
+  chunkBookingIds,
+  hasMoreBookings,
+  mapBulkCompleteResults,
+  openTodayBookings,
+  readBookingsPage,
+  rowsNeedingStart,
+} from '@/utils/teamOwnerBookings';
 import type { BulkRowState } from '@/utils/teamOwnerBookings';
 
 interface OpenTodayBooking {
@@ -37,8 +47,6 @@ interface OpenTodayBooking {
   staff?: { id: string; displayName?: string | null } | null;
 }
 
-const pad = (value: number): string => String(value).padStart(2, '0');
-
 export default function BookingsOpenTodayScreen() {
   const router = useRouter();
   const { lang, t } = useLanguage();
@@ -46,22 +54,39 @@ export default function BookingsOpenTodayScreen() {
   const locale = lang === 'en' ? 'en-US' : 'de-DE';
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [bookings, setBookings] = useState<OpenTodayBooking[]>([]);
   const [rowStates, setRowStates] = useState<Record<string, BulkRowState>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [isBulkCompleting, setIsBulkCompleting] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [now, setNow] = useState<Date>(new Date());
+  const { today: todayStr, now: nowStr } = berlinNow(now);
+  const dayRef = useRef<string>(todayStr);
 
+  // Load every page of today's bookings — `GET /bookings?today=true` is
+  // paginated (default 20, newest first), so a single call misses the rest.
   const loadBookings = useCallback(async () => {
     try {
       setLoading(true);
-      const res: any = await apiJson('/bookings?today=true', { auth: true });
-      const bookingsData = res?.data ?? res;
-      setBookings(Array.isArray(bookingsData?.data) ? bookingsData.data : Array.isArray(bookingsData) ? bookingsData : []);
+      setLoadError(false);
+      const all: OpenTodayBooking[] = [];
+      let page = 1;
+      while (true) {
+        const res: any = await apiJson(`/bookings?today=true&page=${page}&limit=${BOOKINGS_PAGE_LIMIT}`, {
+          auth: true,
+        });
+        const { rows, total } = readBookingsPage<OpenTodayBooking>(res);
+        all.push(...rows);
+        if (rows.length === 0 || total == null) break;
+        if (!hasMoreBookings({ page, limit: BOOKINGS_PAGE_LIMIT, total })) break;
+        page += 1;
+      }
+      setBookings(all);
+      dayRef.current = berlinNow(new Date()).today;
     } catch (error) {
       debugError('Provider open-today bookings load failed', error);
-      setBookings([]);
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -69,13 +94,27 @@ export default function BookingsOpenTodayScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      const current = new Date();
+      setNow(current);
+      dayRef.current = berlinNow(current).today;
       loadBookings();
-      setNow(new Date());
     }, [loadBookings]),
   );
 
-  const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  const nowStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  // Keep the wall clock fresh so rows close as their end time passes.
+  useEffect(() => {
+    const interval = setInterval(() => setNow(new Date()), 60 * 1000);
+    return () => clearInterval(interval);
+  }, []);
+
+  // A new Berlin day means a new set of "today" bookings.
+  useEffect(() => {
+    if (dayRef.current !== todayStr) {
+      dayRef.current = todayStr;
+      loadBookings();
+    }
+  }, [todayStr, loadBookings]);
+
   const openList = openTodayBookings(bookings, { today: todayStr, now: nowStr });
   const remaining = openList.filter((booking) => rowStates[booking.id] !== 'completed');
   const openCount = remaining.length;
@@ -133,8 +172,11 @@ export default function BookingsOpenTodayScreen() {
         toComplete.push(booking.id);
       }
       if (toComplete.length > 0) {
-        const result = await bulkCompleteBookings(toComplete);
-        Object.assign(nextStates, mapBulkCompleteResults(result));
+        // The endpoint accepts at most 50 ids per call (DTO @ArrayMaxSize(50)).
+        for (const chunk of chunkBookingIds(toComplete)) {
+          const result = await bulkCompleteBookings(chunk);
+          Object.assign(nextStates, mapBulkCompleteResults(result));
+        }
       }
       setRowStates((prev) => ({ ...prev, ...nextStates }));
       setShowConfirm(false);
@@ -146,7 +188,12 @@ export default function BookingsOpenTodayScreen() {
     }
   };
 
-  const dateLabel = now.toLocaleDateString(locale, { weekday: 'short', day: '2-digit', month: 'long' });
+  const dateLabel = new Intl.DateTimeFormat(locale, {
+    timeZone: 'Europe/Berlin',
+    weekday: 'short',
+    day: '2-digit',
+    month: 'long',
+  }).format(now);
 
   return (
     <SafeAreaView style={styles.safeContainer}>
@@ -168,14 +215,22 @@ export default function BookingsOpenTodayScreen() {
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.scrollContainer} showsVerticalScrollIndicator={false}>
+          <GermanErrorBanner
+            visible={loadError}
+            message={t('errorUnknown')}
+            actionLabel={t('appointmentsRetry')}
+            onAction={loadBookings}
+          />
           <Text style={styles.subtitle}>
             {dateLabel} · {t('ownerBookOpenSubtitle')}
           </Text>
 
           {openList.length === 0 ? (
-            <View style={styles.emptyCard}>
-              <Text style={styles.emptyText}>{t('dashboardNoAppts')}</Text>
-            </View>
+            loadError ? null : (
+              <View style={styles.emptyCard}>
+                <Text style={styles.emptyText}>{t('dashboardNoAppts')}</Text>
+              </View>
+            )
           ) : (
             openList.map((booking) => {
               const rowState = rowStates[booking.id];

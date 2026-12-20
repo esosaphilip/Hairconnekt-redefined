@@ -91,8 +91,8 @@ export const TEAM_OWNER_BOOKINGS_TRANSLATIONS = {
     en: 'Mark {n} appointments as completed?',
   },
   ownerBookConfirmBody: {
-    de: 'Kund:innen können dann bewerten. Wer nicht da war, markiere einzeln als „Nicht erschienen“.',
-    en: 'Clients can then leave a review. Mark anyone who did not show up individually as “no-show”.',
+    de: 'Kund:innen können dann bewerten.',
+    en: 'Clients can then leave a review.',
   },
   ownerBookConfirmYes: { de: 'Ja, abschließen', en: 'Yes, complete' },
   ownerBookCompleteAll: { de: 'Alle {n} abschließen', en: 'Complete all {n}' },

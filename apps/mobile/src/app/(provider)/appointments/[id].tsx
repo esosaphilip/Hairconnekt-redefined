@@ -38,7 +38,11 @@ import { useSetupStatus } from '@/hooks/useSetupStatus';
 import { listStaff, reassignBookingStaff } from '@/services/teamService';
 import type { Staff } from '@/types/team';
 import { parseTeamError } from '@/utils/teamErrors';
-import { eligibleStaffForBooking, staffMissingBookedServices } from '@/utils/teamOwnerBookings';
+import {
+  eligibleStaffForBooking,
+  personRowLabelKey,
+  staffMissingBookedServices,
+} from '@/utils/teamOwnerBookings';
 import { InitialsAvatar } from '@/components/team/owner/InitialsAvatar';
 import { ReassignSheet } from '@/components/team/owner/ReassignSheet';
 
@@ -572,16 +576,23 @@ export default function ProviderAppointmentDetailScreen() {
 
         </View>
 
-        {/* Team member (team mode only) */}
-        {setup.teamMode && booking.staff?.displayName ? (
+        {/* Team member (team mode only) — always shown so an unassigned booking
+            (created before the salon had a team) can still get a person. */}
+        {setup.teamMode ? (
           <View style={styles.personRow}>
-            <InitialsAvatar name={booking.staff.displayName} size={40} />
+            {booking.staff?.displayName ? (
+              <InitialsAvatar name={booking.staff.displayName} size={40} />
+            ) : (
+              <View style={styles.personAvatarOpen}>
+                <Feather name="user" size={fontSizes.lg} color={colors.textSecondary} />
+              </View>
+            )}
             <View style={styles.personInfo}>
               <Text style={styles.personLabel} numberOfLines={1}>
-                {t('ownerBookPersonChosenBy').replace('{name}', booking.client?.firstName ?? '')}
+                {t(personRowLabelKey(booking)).replace('{name}', booking.client?.firstName ?? '')}
               </Text>
               <Text style={styles.personName} numberOfLines={1}>
-                {booking.staff.displayName}
+                {booking.staff?.displayName ?? t('ownerBookPersonOpen')}
               </Text>
             </View>
             {(bookingStatus(booking.status) === 'pending' || bookingStatus(booking.status) === 'confirmed') && (
@@ -990,6 +1001,14 @@ const styles = StyleSheet.create({
     ...shadows.card,
   },
   personInfo: { flex: 1 },
+  personAvatarOpen: {
+    width: layout.avatarSm,
+    height: layout.avatarSm,
+    borderRadius: borderRadius.full,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   personLabel: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary, marginBottom: spacing.xxxs },
   personName: { fontFamily: fonts.bodyBold, fontSize: fontSizes.md, color: colors.textPrimary },
   personChangeLink: {

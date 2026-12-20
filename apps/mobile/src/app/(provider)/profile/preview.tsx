@@ -77,16 +77,11 @@ export default function ProfilePreviewScreen() {
       setProvider(meData);
 
       // Provider preview should mirror the public customer-facing profile.
-      const [pubRes, servRes, portRes, revRes] = await Promise.all([
-        apiJson<any>(`/providers/${meData.id}`, { timeoutMs: 20000, retryCount: 1 }).catch(() => null),
+      const [servRes, portRes, revRes] = await Promise.all([
         apiJson<any>(`/providers/${meData.id}/services`, { timeoutMs: 20000, retryCount: 1 }),
         apiJson<any>(`/providers/${meData.id}/portfolio`, { timeoutMs: 20000, retryCount: 1 }),
         apiJson<any>(`/providers/${meData.id}/reviews`, { timeoutMs: 20000, retryCount: 1 }),
       ]);
-
-      // teamMode + team live on the public profile response, not on the /providers/me entity.
-      const publicData = pubRes?.data ?? pubRes ?? null;
-      setPublicProfile(publicData);
 
       const servArr = servRes?.data ?? servRes ?? [];
       setServices(Array.isArray(servArr) ? servArr : []);
@@ -98,6 +93,20 @@ export default function ProfilePreviewScreen() {
 
       const revArr = revRes?.data ?? revRes ?? [];
       setReviews(Array.isArray(revArr) ? revArr : []);
+
+      // teamMode + team live on the public profile response, not on the
+      // /providers/me entity. A failed read must not silently hide the Team
+      // tab: keep the last-known profile and surface the banner for a retry —
+      // only a successful `teamMode: false` hides the tab.
+      try {
+        const pubRes = await apiJson<any>(`/providers/${meData.id}`, { timeoutMs: 20000, retryCount: 1 });
+        setPublicProfile(pubRes?.data ?? pubRes ?? null);
+      } catch (pubError: any) {
+        setErrorStatus(pubError?.status ?? pubError?.response?.status);
+        setErrorMessage(pubError?.message ?? t('errorUnknown'));
+        setErrorVisible(true);
+      }
+
       hasLoadedRef.current = true;
     } catch (e: any) {
       setErrorStatus(e?.status ?? e?.response?.status);

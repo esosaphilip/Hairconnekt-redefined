@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState, useMemo } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, ScrollView, Switch, ActivityIndicator, Pressable } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
@@ -13,7 +13,13 @@ import { debugError } from '@/utils/logger';
 import { getBookingLocation } from '@/utils/bookingLocation';
 import { useSetupStatus } from '../../hooks/useSetupStatus';
 import { buildSetupChecklist } from '@/utils/teamOwner';
-import { openTodayCount } from '@/utils/teamOwnerBookings';
+import {
+  BOOKINGS_PAGE_LIMIT,
+  berlinNow,
+  hasMoreBookings,
+  openTodayCount,
+  readBookingsPage,
+} from '@/utils/teamOwnerBookings';
 import { workingDaysLabel } from '@/utils/teamFormat';
 import type { StaffScheduleDay } from '@/types/team';
 
@@ -37,6 +43,31 @@ export default function ProviderDashboardScreen() {
   const [serviceCount, setServiceCount] = useState<number | null>(null);
   const [teamCount, setTeamCount] = useState<number | null>(null);
   const [salonSchedule, setSalonSchedule] = useState<StaffScheduleDay[]>([]);
+  const { today: todayStr, now: nowStr } = berlinNow(now);
+  const dayRef = useRef<string>(todayStr);
+
+  // Load every page of today's bookings — `GET /bookings?today=true` is
+  // paginated (default 20, newest first), so one call misses the rest.
+  const loadTodayBookings = useCallback(async () => {
+    try {
+      const all: any[] = [];
+      let page = 1;
+      while (true) {
+        const res: any = await apiJson(`/bookings?today=true&page=${page}&limit=${BOOKINGS_PAGE_LIMIT}`, {
+          auth: true,
+        });
+        const { rows, total } = readBookingsPage<any>(res);
+        all.push(...rows);
+        if (rows.length === 0 || total == null) break;
+        if (!hasMoreBookings({ page, limit: BOOKINGS_PAGE_LIMIT, total })) break;
+        page += 1;
+      }
+      setTodayBookings(all);
+      dayRef.current = berlinNow(new Date()).today;
+    } catch (error) {
+      debugError('Provider dashboard today bookings load failed', error);
+    }
+  }, []);
 
   // Reload the checklist counts on every focus so the Team row updates after a
   // member is added (same pattern as useSetupStatus).
@@ -127,12 +158,12 @@ export default function ProviderDashboardScreen() {
   const loadData = async () => {
     try {
       setLoading(true);
-      
-      // Load stats and bookings in parallel
-      const [providerRes, statsRes, bookingsRes] = await Promise.all([
+
+      // Load profile + stats; today's bookings are paginated and loaded by
+      // loadTodayBookings so every page is included.
+      const [providerRes, statsRes] = await Promise.all([
         apiJson<any>('/providers/me', { auth: true }).catch(() => null),
         apiJson<any>('/providers/me/stats', { auth: true }).catch(() => null),
-        apiJson<any>('/bookings?today=true', { auth: true }).catch(() => null),
       ]);
 
       if (providerRes) {
@@ -144,11 +175,6 @@ export default function ProviderDashboardScreen() {
       if (statsRes) {
         const statsData = statsRes.data ?? statsRes;
         setStats(statsData);
-      }
-
-      if (bookingsRes) {
-        const bookingsData = bookingsRes.data ?? bookingsRes;
-        setTodayBookings(bookingsData.data || bookingsData || []);
       }
     } catch (error) {
       debugError('Provider dashboard load failed', error);
@@ -191,7 +217,7 @@ export default function ProviderDashboardScreen() {
       });
       
       if (response.ok) {
-        loadData(); // Reload to get updated status
+        loadTodayBookings(); // Reload to get updated status
       }
     } catch (error) {
       debugError('Provider booking start failed', error);
@@ -208,6 +234,21 @@ export default function ProviderDashboardScreen() {
       setNow(new Date());
     }, []),
   );
+
+  // Reload today's bookings on every focus so the banner reflects new/started
+  // bookings (same pattern as the checklist counts).
+  useFocusEffect(
+    useCallback(() => {
+      loadTodayBookings();
+    }, [loadTodayBookings]),
+  );
+
+  // Berlin day rollover: when "today" changes, drop yesterday's list and reload.
+  useEffect(() => {
+    if (dayRef.current !== todayStr) {
+      loadTodayBookings();
+    }
+  }, [todayStr, loadTodayBookings]);
 
   const canStartBooking = useCallback((booking: any): boolean => {
     if (!booking?.scheduledDate || !booking?.scheduledTime) return false;
@@ -265,11 +306,7 @@ export default function ProviderDashboardScreen() {
     { key: 'staff', title: t('teamChecklistRowTeam'), sub: teamSub, route: '/(provider)/team' },
   ];
 
-  const pad = (value: number) => String(value).padStart(2, '0');
-  const openTodayCountValue = openTodayCount(todayBookings, {
-    today: `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`,
-    now: `${pad(now.getHours())}:${pad(now.getMinutes())}`,
-  });
+  const openTodayCountValue = openTodayCount(todayBookings, { today: todayStr, now: nowStr });
 
   return (
     <SafeAreaView style={styles.safeContainer}>
