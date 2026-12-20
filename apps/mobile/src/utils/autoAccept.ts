@@ -21,12 +21,42 @@ export const shouldShowInstantBookingBadge = (value?: boolean | null): boolean =
   value === true;
 
 /**
- * Which copy key the owner request screen uses once a booking is confirmed.
- * Auto-accepted bookings are CONFIRMED without an owner tap, so the neutral
- * "✓ Bestätigt" copy replaces the "you declined" copy; anything else keeps the
- * existing declined wording.
+ * Copy key for the owner request screen's status card, per booking status.
+ * The card is only shown for non-pending bookings; a booking that is not
+ * confirmed/in-progress/completed must never fall back to the "declined" copy
+ * (regression: completed and in-progress bookings read as „abgelehnt“).
+ * Returns `null` for anything else, so the screen shows the booking's own
+ * neutral status label instead.
  */
-export const ownerRequestConfirmedCopyKey = (status?: string | null): string =>
-  bookingStatus(status ?? undefined) === 'confirmed'
-    ? 'bookingRequestConfirmedNeutral'
-    : 'bookingRequestDeclined';
+export const ownerRequestStatusCopyKey = (status?: string | null): string | null => {
+  switch (bookingStatus(status ?? undefined)) {
+    case 'confirmed':
+      return 'bookingRequestConfirmedNeutral';
+    case 'in_progress':
+      return 'bookingRequestInProgress';
+    case 'completed':
+      return 'bookingRequestCompleted';
+    case 'cancelled':
+      return 'bookingRequestDeclined';
+    default:
+      return null;
+  }
+};
+
+/**
+ * Tone for the owner request status card: green for confirmed/completed,
+ * neutral for in-progress (and any unknown status), red only for cancelled.
+ */
+export const ownerRequestStatusTone = (
+  status?: string | null,
+): 'positive' | 'neutral' | 'negative' => {
+  switch (bookingStatus(status ?? undefined)) {
+    case 'confirmed':
+    case 'completed':
+      return 'positive';
+    case 'cancelled':
+      return 'negative';
+    default:
+      return 'neutral';
+  }
+};

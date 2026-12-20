@@ -19,4 +19,12 @@ export const AUTO_ACCEPT_TRANSLATIONS = {
     de: '✓ Bestätigt',
     en: '✓ Confirmed',
   },
+  bookingRequestInProgress: {
+    de: 'Läuft',
+    en: 'In progress',
+  },
+  bookingRequestCompleted: {
+    de: '✓ Abgeschlossen',
+    en: '✓ Completed',
+  },
 } as const;

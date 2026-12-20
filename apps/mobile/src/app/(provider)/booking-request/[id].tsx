@@ -4,7 +4,7 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { colors, fonts, fontSizes, spacing, shadows, borderRadius, layout } from '../../../theme';
 import { bookingStatus, bookingStatusLabel } from '../../../utils/booking-status';
-import { ownerRequestConfirmedCopyKey } from '../../../utils/autoAccept';
+import { ownerRequestStatusCopyKey, ownerRequestStatusTone } from '../../../utils/autoAccept';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { formatAmount, formatBookingTime } from '@/utils/format';
 import { debugError } from '@/utils/logger';
@@ -260,6 +260,22 @@ export default function BookingRequestScreen() {
   });
   const timeStr = formatBookingTime(booking.scheduledTime, lang);
   const eligibleStaff = setup.teamMode ? eligibleStaffForBooking(booking, staffList) : [];
+
+  // Status card (non-pending bookings): copy + colour both follow the status.
+  const statusTone = ownerRequestStatusTone(booking.status);
+  const statusCardStyle =
+    statusTone === 'positive'
+      ? styles.statusCardConfirmed
+      : statusTone === 'negative'
+        ? styles.statusCardCancelled
+        : styles.statusCardNeutral;
+  const statusCardTextStyle =
+    statusTone === 'positive'
+      ? styles.statusCardTextConfirmed
+      : statusTone === 'negative'
+        ? styles.statusCardTextCancelled
+        : styles.statusCardTextNeutral;
+  const statusCopyKey = ownerRequestStatusCopyKey(booking.status);
   
   const getStatusBadge = () => {
     const s = bookingStatus(booking.status);
@@ -501,9 +517,9 @@ export default function BookingRequestScreen() {
             </TouchableOpacity>
           </>
         ) : (
-          <View style={[styles.statusCard, bookingStatus(booking.status) === 'confirmed' ? styles.statusCardConfirmed : styles.statusCardCancelled]}>
-            <Text style={[styles.statusCardText, bookingStatus(booking.status) === 'confirmed' ? styles.statusCardTextConfirmed : styles.statusCardTextCancelled]}>
-              {bookingStatus(booking.status) === 'confirmed' ? t(ownerRequestConfirmedCopyKey(booking.status)) : t('bookingRequestDeclined')}
+          <View style={[styles.statusCard, statusCardStyle]}>
+            <Text style={[styles.statusCardText, statusCardTextStyle]}>
+              {statusCopyKey ? t(statusCopyKey) : bookingStatusLabel(booking.status, lang)}
             </Text>
           </View>
         )}
@@ -685,9 +701,11 @@ const styles = StyleSheet.create({
   },
   statusCardConfirmed: { backgroundColor: colors.greenLight },
   statusCardCancelled: { backgroundColor: colors.errorLightSolid },
+  statusCardNeutral: { backgroundColor: colors.surface },
   statusCardText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.sm },
   statusCardTextConfirmed: { color: colors.green },
   statusCardTextCancelled: { color: colors.error },
+  statusCardTextNeutral: { color: colors.textSecondary },
 
   personHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
   personHeaderTextWrap: { flex: 1, marginRight: spacing.sm },

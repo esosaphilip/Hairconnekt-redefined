@@ -1,7 +1,8 @@
 import {
   shouldShowProviderConfirmStep,
   shouldShowInstantBookingBadge,
-  ownerRequestConfirmedCopyKey,
+  ownerRequestStatusCopyKey,
+  ownerRequestStatusTone,
 } from '../src/utils/autoAccept';
 import { TRANSLATIONS, BASE_TRANSLATIONS } from '../src/contexts/LanguageContext';
 import { AUTO_ACCEPT_TRANSLATIONS } from '../src/contexts/translations/autoAccept';
@@ -55,30 +56,66 @@ describe('T29 shouldShowInstantBookingBadge', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3. Owner request screen — confirmed copy choice
+// 3. Owner request screen — status card copy + tone per booking status
+//    (regression: completed/in-progress used to read as "declined")
 // ─────────────────────────────────────────────────────────────────────────────
-describe('T29 ownerRequestConfirmedCopyKey', () => {
+describe('T29 ownerRequestStatusCopyKey', () => {
   it('uses the neutral "✓ Bestätigt" key for a CONFIRMED booking', () => {
-    expect(ownerRequestConfirmedCopyKey('CONFIRMED')).toBe('bookingRequestConfirmedNeutral');
+    expect(ownerRequestStatusCopyKey('CONFIRMED')).toBe('bookingRequestConfirmedNeutral');
+    expect(ownerRequestStatusCopyKey('confirmed')).toBe('bookingRequestConfirmedNeutral');
   });
 
-  it('uses the neutral key for a lowercase confirmed status', () => {
-    expect(ownerRequestConfirmedCopyKey('confirmed')).toBe('bookingRequestConfirmedNeutral');
+  it('uses the "Läuft" key for an IN_PROGRESS booking', () => {
+    expect(ownerRequestStatusCopyKey('IN_PROGRESS')).toBe('bookingRequestInProgress');
+    expect(ownerRequestStatusCopyKey('in_progress')).toBe('bookingRequestInProgress');
   });
 
-  it('falls back to the declined copy for anything else', () => {
-    expect(ownerRequestConfirmedCopyKey('CANCELLED')).toBe('bookingRequestDeclined');
-    expect(ownerRequestConfirmedCopyKey('PENDING')).toBe('bookingRequestDeclined');
-    expect(ownerRequestConfirmedCopyKey(undefined)).toBe('bookingRequestDeclined');
+  it('uses the "✓ Abgeschlossen" key for a COMPLETED booking', () => {
+    expect(ownerRequestStatusCopyKey('COMPLETED')).toBe('bookingRequestCompleted');
+    expect(ownerRequestStatusCopyKey('completed')).toBe('bookingRequestCompleted');
   });
 
-  it('points at keys that exist in TRANSLATIONS', () => {
-    expect(
-      TRANSLATIONS['bookingRequestConfirmedNeutral' as keyof typeof TRANSLATIONS],
-    ).toBeDefined();
-    expect(
-      TRANSLATIONS['bookingRequestDeclined' as keyof typeof TRANSLATIONS],
-    ).toBeDefined();
+  it('uses the declined copy for a CANCELLED booking', () => {
+    expect(ownerRequestStatusCopyKey('CANCELLED')).toBe('bookingRequestDeclined');
+    expect(ownerRequestStatusCopyKey('cancelled')).toBe('bookingRequestDeclined');
+  });
+
+  it('returns null for anything else so the screen shows the neutral status label', () => {
+    expect(ownerRequestStatusCopyKey('PENDING')).toBeNull();
+    expect(ownerRequestStatusCopyKey('NO_SHOW')).toBeNull();
+    expect(ownerRequestStatusCopyKey(undefined)).toBeNull();
+    expect(ownerRequestStatusCopyKey(null)).toBeNull();
+    expect(ownerRequestStatusCopyKey('')).toBeNull();
+  });
+
+  it('points at copy keys that exist in TRANSLATIONS', () => {
+    for (const status of ['confirmed', 'in_progress', 'completed', 'cancelled']) {
+      const key = ownerRequestStatusCopyKey(status);
+      expect(key).not.toBeNull();
+      expect(TRANSLATIONS[key as keyof typeof TRANSLATIONS]).toBeDefined();
+    }
+  });
+});
+
+describe('T29 ownerRequestStatusTone', () => {
+  it('is positive for confirmed and completed', () => {
+    expect(ownerRequestStatusTone('CONFIRMED')).toBe('positive');
+    expect(ownerRequestStatusTone('COMPLETED')).toBe('positive');
+  });
+
+  it('is neutral for in_progress', () => {
+    expect(ownerRequestStatusTone('IN_PROGRESS')).toBe('neutral');
+  });
+
+  it('is negative only for cancelled', () => {
+    expect(ownerRequestStatusTone('CANCELLED')).toBe('negative');
+  });
+
+  it('is neutral for pending, no_show and unknown statuses', () => {
+    expect(ownerRequestStatusTone('PENDING')).toBe('neutral');
+    expect(ownerRequestStatusTone('NO_SHOW')).toBe('neutral');
+    expect(ownerRequestStatusTone(undefined)).toBe('neutral');
+    expect(ownerRequestStatusTone('')).toBe('neutral');
   });
 });
 
@@ -127,5 +164,9 @@ describe('T29 autoAccept translations: wired into TRANSLATIONS, no collisions', 
     expect(AUTO_ACCEPT_TRANSLATIONS.clientInstantBookingBadge.en).toBe('Instant booking');
     expect(AUTO_ACCEPT_TRANSLATIONS.bookingRequestConfirmedNeutral.de).toBe('✓ Bestätigt');
     expect(AUTO_ACCEPT_TRANSLATIONS.bookingRequestConfirmedNeutral.en).toBe('✓ Confirmed');
+    expect(AUTO_ACCEPT_TRANSLATIONS.bookingRequestInProgress.de).toBe('Läuft');
+    expect(AUTO_ACCEPT_TRANSLATIONS.bookingRequestInProgress.en).toBe('In progress');
+    expect(AUTO_ACCEPT_TRANSLATIONS.bookingRequestCompleted.de).toBe('✓ Abgeschlossen');
+    expect(AUTO_ACCEPT_TRANSLATIONS.bookingRequestCompleted.en).toBe('✓ Completed');
   });
 });
