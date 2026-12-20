@@ -280,8 +280,12 @@ describe('T28 bookingDurationMinutes', () => {
     ).toBe(75);
   });
 
-  it('is 0 when there is no duration information', () => {
-    expect(bookingDurationMinutes({ id: 'b1', services: [] })).toBe(0);
+  it('floors an empty service list at 30 minutes (matches the backend)', () => {
+    expect(bookingDurationMinutes({ id: 'b1', services: [] })).toBe(30);
+  });
+
+  it('floors a short 15-minute service at 30 minutes', () => {
+    expect(bookingDurationMinutes({ id: 'b1', services: [{ durationMin: 15 }] })).toBe(30);
   });
 });
 
