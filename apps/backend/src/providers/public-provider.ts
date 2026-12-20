@@ -22,6 +22,8 @@ export const PUBLIC_PROVIDER_PROFILE_KEYS = [
   'startingPrice',
   'distanceKm',
   'isVerified',
+  // Spec 1.0.7 §3.3: whether new bookings are confirmed automatically.
+  'autoAcceptBookings',
   // Spec 1.0.7 §2 (rule 8): additive team fields, only meaningful for salon/barber in team mode.
   'teamMode',
   'team',
@@ -65,6 +67,7 @@ export function toPublicProviderProfile(
     startingPrice: computed.startingPrice,
     distanceKm: computed.distanceKm,
     isVerified: provider.identityVerifiedAt != null,
+    autoAcceptBookings: provider.autoAcceptBookings,
     teamMode: computed.teamMode ?? false,
     team: computed.team ?? [],
   };

@@ -421,7 +421,7 @@ export class ProvidersService {
   async updateMyProfile(userId: string, data: Record<string, any>): Promise<Provider> {
     const provider = await this.getMe(userId);
     const allowedFields = ['businessName', 'bio', 'street', 'houseNumber', 'city', 'postalCode',
-      'serviceRadius', 'languages', 'cancellationPolicy', 'bufferMinutes'];
+      'serviceRadius', 'languages', 'cancellationPolicy', 'bufferMinutes', 'autoAcceptBookings'];
     const addressFields = new Set(['street', 'houseNumber', 'city', 'postalCode']);
     let addressChanged = false;
     for (const key of allowedFields) {

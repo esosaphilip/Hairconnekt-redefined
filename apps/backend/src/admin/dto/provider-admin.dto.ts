@@ -75,6 +75,10 @@ export class ProviderAdminDto {
   @IsBoolean()
   isEmailVerified: boolean;
 
+  /** Spec 1.0.7 §3.3: the per-provider auto-accept switch shown/edited in the admin panel. */
+  @IsBoolean()
+  autoAcceptBookings: boolean;
+
   user: ProviderAdminUserDto;
 
   @IsInt()
@@ -105,6 +109,7 @@ export class ProviderAdminDto {
     dto.ageConfirmedAt = row.ageConfirmedAt ? new Date(row.ageConfirmedAt) : null;
     dto.avatarUrl = row.avatarUrl ?? null;
     dto.isEmailVerified = Boolean(row.userIsEmailVerified);
+    dto.autoAcceptBookings = Boolean(row.autoAcceptBookings);
     dto.servicesCount = Number(row.servicesCount ?? 0);
     dto.createdAt = new Date(row.createdAt).toISOString();
 

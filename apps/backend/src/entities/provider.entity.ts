@@ -71,6 +71,10 @@ export class Provider {
   @Column({ type: 'int', default: 0 })
   bufferMinutes: number;
 
+  /** Spec 1.0.7 §3.3: when true, new bookings are created CONFIRMED instead of PENDING. */
+  @Column({ type: 'boolean', default: false })
+  autoAcceptBookings: boolean;
+
   @Column({ type: 'int', nullable: true })
   experienceYears: number;
 

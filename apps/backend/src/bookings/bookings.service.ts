@@ -601,7 +601,11 @@ export class BookingsService {
       .andWhere('booking.providerId = :providerId', { providerId })
       .andWhere('booking.scheduledDate = :scheduledDate', { scheduledDate })
       .andWhere('booking.scheduledTime = :scheduledTime', { scheduledTime })
-      .andWhere('booking.status = :status', { status: BookingStatus.PENDING });
+      // Spec 1.0.7 §3.3: with auto-accept a replayed POST would otherwise create a second
+      // CONFIRMED booking, so an existing CONFIRMED row is a replay too.
+      .andWhere('booking.status IN (:...statuses)', {
+        statuses: [BookingStatus.PENDING, BookingStatus.CONFIRMED],
+      });
 
     // Fix HAI-12 #8: in team mode the replay must also match the requested person
     // (NULL = "Keine Präferenz"). Classic providers keep the previous behaviour.
@@ -682,6 +686,15 @@ export class BookingsService {
     });
   }
 
+  /**
+   * Spec 1.0.7 §3.3: the ONE place that maps the provider's auto-accept setting to a new
+   * booking's initial status, shared by both create write paths so they can never drift.
+   * Auto-accept on → the booking is created CONFIRMED; off → today's PENDING request.
+   */
+  private initialBookingStatus(provider: { autoAcceptBookings?: boolean }): BookingStatus {
+    return provider.autoAcceptBookings === true ? BookingStatus.CONFIRMED : BookingStatus.PENDING;
+  }
+
   async createBooking(clientId: string, dto: CreateBookingDto) {
     const actor = { id: clientId, role: UserRole.CLIENT };
     await this.access.authorizeBooking(actor, 'booking:create', undefined, {
@@ -708,7 +721,7 @@ export class BookingsService {
 
     const providerData = await this.providerRepo.findOne({
       where: { id: providerId },
-      select: ['id', 'bufferMinutes', 'identityVerifiedAt', 'providerType'],
+      select: ['id', 'bufferMinutes', 'identityVerifiedAt', 'providerType', 'autoAcceptBookings'],
     });
     if (!providerData) {
       throw new NotFoundException('Anbieter nicht gefunden.');
@@ -841,7 +854,7 @@ export class BookingsService {
           bookingNumber,
           clientId,
           providerId,
-          status: BookingStatus.PENDING,
+          status: this.initialBookingStatus(providerData),
           scheduledDate,
           scheduledTime,
           isMobile,
@@ -942,7 +955,7 @@ export class BookingsService {
           bookingNumber,
           clientId,
           providerId,
-          status: BookingStatus.PENDING,
+          status: this.initialBookingStatus(providerData),
           scheduledDate,
           scheduledTime,
           isMobile,
@@ -983,6 +996,9 @@ export class BookingsService {
     }
 
     const fullBooking = await this.loadFullBooking(savedBookingId);
+    // Spec 1.0.7 §3.3: an auto-confirmed create tells the provider the booking was confirmed
+    // automatically; every other create keeps today's request wording.
+    const autoConfirmed = fullBooking?.status === BookingStatus.CONFIRMED;
 
     if (fullBooking?.provider?.userId && fullBooking?.client) {
       notificationTasks.push({
@@ -990,8 +1006,8 @@ export class BookingsService {
         payload: {
           userId: fullBooking.provider.userId,
           type: 'new_booking',
-          titleDe: 'Neue Buchungsanfrage',
-          titleEn: 'New Booking Request',
+          titleDe: autoConfirmed ? 'Neue Buchung (automatisch bestätigt)' : 'Neue Buchungsanfrage',
+          titleEn: autoConfirmed ? 'New booking (confirmed automatically)' : 'New Booking Request',
           bodyDe: `${fullBooking.client.firstName} möchte einen Termin am ${fullBooking.scheduledDate} um ${fullBooking.scheduledTime} Uhr`,
           bodyEn: `${fullBooking.client.firstName} wants to book on ${fullBooking.scheduledDate} at ${fullBooking.scheduledTime}`,
           data: { screen: `/(provider)/booking-request/${fullBooking.id}`, bookingId: fullBooking.id },
@@ -1009,6 +1025,12 @@ export class BookingsService {
           }`,
         );
       }
+    }
+
+    // Spec 1.0.7 §3.3: an auto-confirmed create fires the SAME client push + staff mail as a
+    // manual accept, through the shared side-effect method, after the row committed.
+    if (autoConfirmed) {
+      await this.runConfirmedBookingSideEffects(savedBookingId);
     }
 
     return {
@@ -1194,9 +1216,34 @@ export class BookingsService {
 
           booking.scheduledDate = dto.scheduledDate;
           booking.scheduledTime = dto.scheduledTime;
-          booking.status = BookingStatus.PENDING;
-          // HAI-16 §B.7: becoming PENDING again restarts the team request-expiry clock.
-          booking.pendingSince = new Date();
+
+          if (initialBooking.provider?.autoAcceptBookings === true) {
+            // Spec 1.0.7 §3.3: an auto-accept provider keeps the moved booking CONFIRMED,
+            // re-running the accept-style staff check inside the same locks. If that confirm
+            // step fails the move stays and the booking falls back to today's PENDING — the
+            // booking is never lost.
+            try {
+              const resolvedStaffId = await this.resolveStaffForConfirm(
+                manager,
+                initialBooking.providerId,
+                booking,
+                serviceIds,
+                serviceDurationMin,
+                bufferMin,
+                null,
+              );
+              if (resolvedStaffId !== undefined) booking.staffId = resolvedStaffId;
+              booking.status = BookingStatus.CONFIRMED;
+            } catch {
+              booking.status = BookingStatus.PENDING;
+              // HAI-16 §B.7: becoming PENDING again restarts the team request-expiry clock.
+              booking.pendingSince = new Date();
+            }
+          } else {
+            booking.status = BookingStatus.PENDING;
+            // HAI-16 §B.7: becoming PENDING again restarts the team request-expiry clock.
+            booking.pendingSince = new Date();
+          }
 
           if (dto.reason) {
             booking.clientNotes = booking.clientNotes
@@ -1265,6 +1312,12 @@ export class BookingsService {
           }`,
         );
       }
+    }
+
+    // Spec 1.0.7 §3.3: a reschedule the provider auto-accepts fires the same client push +
+    // staff mail (the staff mail decides „verschoben" vs „neu zugeteilt" on its own).
+    if (bookingAfter?.status === BookingStatus.CONFIRMED) {
+      await this.runConfirmedBookingSideEffects(bookingAfter.id);
     }
 
     return this.findOne(id, user);
@@ -1459,6 +1512,111 @@ export class BookingsService {
     }
   }
 
+  /**
+   * Spec 1.0.7 §3.3: the team-person decision shared by `acceptBooking` and the reschedule
+   * re-confirm, so the two can never drift. Given the FRESH booking row it returns the
+   * staff id to store (`undefined` = leave the stored person untouched, e.g. a classic
+   * provider). A stored person who is still free stays; if free is false a free person is
+   * picked (or `NoStaffAvailable`); a legacy booking with nobody gets a pick.
+   */
+  private async resolveStaffForConfirm(
+    manager: EntityManager,
+    providerId: string,
+    row: Booking,
+    serviceIds: string[],
+    serviceDurationMin: number,
+    bufferMin: number,
+    requestedStaffId: string | null,
+  ): Promise<string | null | undefined> {
+    const assignedStaffId = row.staffId;
+    // `undefined` means "leave the stored person untouched" (classic providers).
+    let resolvedStaffId: string | null | undefined = undefined;
+
+    if (requestedStaffId) {
+      const check = await this.staffService.isStaffFreeForBooking(
+        providerId, row.scheduledDate, row.scheduledTime, serviceIds,
+        serviceDurationMin, bufferMin, requestedStaffId, row.id, manager,
+      );
+      if (check.teamMode) {
+        if (!check.eligible) {
+          throw new BadRequestException(
+            'Dieses Teammitglied ist für diesen Termin nicht verfügbar.',
+          );
+        }
+        if (!check.free) throw new StaffNotAvailableException(requestedStaffId);
+        resolvedStaffId = requestedStaffId;
+      }
+    } else if (assignedStaffId) {
+      const check = await this.staffService.isStaffFreeForBooking(
+        providerId, row.scheduledDate, row.scheduledTime, serviceIds,
+        serviceDurationMin, bufferMin, assignedStaffId, row.id, manager,
+      );
+      if (check.teamMode) {
+        if (check.free) {
+          resolvedStaffId = assignedStaffId;
+        } else {
+          const pick = await this.staffService.pickFreeStaffForBooking(
+            providerId, row.scheduledDate, row.scheduledTime, serviceIds,
+            serviceDurationMin, bufferMin, row.id, manager,
+          );
+          if (!pick.staffId) throw new NoStaffAvailableException();
+          resolvedStaffId = pick.staffId;
+        }
+      }
+    } else {
+      // Legacy booking (no person yet): auto-pick when a team is available, but a legacy
+      // booking that finds nobody stays NULL and is still confirmed.
+      const pick = await this.staffService.pickFreeStaffForBooking(
+        providerId, row.scheduledDate, row.scheduledTime, serviceIds,
+        serviceDurationMin, bufferMin, row.id, manager,
+      );
+      if (pick.teamMode) resolvedStaffId = pick.staffId ?? null;
+    }
+
+    return resolvedStaffId;
+  }
+
+  /**
+   * Spec 1.0.7 §3.3: the post-commit side effects a CONFIRMED booking always triggers — the
+   * client push („Buchung bestätigt ✓") and the HAI-18 staff e-mail state-sync. Shared by
+   * `acceptBooking` and the auto-confirmed create, so both fire exactly the same things.
+   */
+  private async runConfirmedBookingSideEffects(bookingId: string): Promise<void> {
+    let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
+
+    const bookingAfter = await this.loadFullBooking(bookingId);
+    if (bookingAfter?.provider) {
+      notificationTasks.push({
+        context: 'booking acceptance',
+        payload: {
+          userId: bookingAfter.clientId,
+          type: 'booking_confirmed',
+          titleDe: 'Buchung bestätigt ✓',
+          titleEn: 'Booking Confirmed ✓',
+          bodyDe: `Dein Termin mit ${bookingAfter.provider.businessName} am ${bookingAfter.scheduledDate} wurde bestätigt`,
+          bodyEn: `Your appointment with ${bookingAfter.provider.businessName} on ${bookingAfter.scheduledDate} is confirmed`,
+          data: { screen: `/(client)/appointments/${bookingAfter.id}`, bookingId: bookingAfter.id },
+        },
+      });
+    }
+
+    if (notificationTasks.length > 0 && bookingAfter) {
+      try {
+        await this.fireNotificationsAndUpdateFlags(bookingAfter.id, notificationTasks);
+      } catch (err) {
+        this.logger.error(
+          `Notification dispatch failed for booking ${bookingAfter.id}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
+    // HAI-18 §5: after the confirmation committed, decide new/moved/reassigned against the
+    // fresh row + the `staffEmailed*` record. Fire-and-forget, never fails this action.
+    await this.staffMailService.onBookingStateChanged(bookingId);
+  }
+
   async acceptBooking(id: string, user: any, dto?: AcceptBookingDto) {
     const preCheck = await this.findBookingForProvider(id, user);
     if (preCheck.status === BookingStatus.CONFIRMED) {
@@ -1489,51 +1647,11 @@ export class BookingsService {
         }
 
         // §A.3: the default assignee is the FRESH row's person, so an accept without an
-        // override never undoes a reassignment that landed before the lock.
-        const assignedStaffId = row.staffId;
-        // `undefined` means "leave the stored person untouched" (classic providers).
-        let resolvedStaffId: string | null | undefined = undefined;
-
-        if (requestedStaffId) {
-          const check = await this.staffService.isStaffFreeForBooking(
-            providerId, row.scheduledDate, row.scheduledTime, serviceIds,
-            serviceDurationMin, bufferMin, requestedStaffId, id, manager,
-          );
-          if (check.teamMode) {
-            if (!check.eligible) {
-              throw new BadRequestException(
-                'Dieses Teammitglied ist für diesen Termin nicht verfügbar.',
-              );
-            }
-            if (!check.free) throw new StaffNotAvailableException(requestedStaffId);
-            resolvedStaffId = requestedStaffId;
-          }
-        } else if (assignedStaffId) {
-          const check = await this.staffService.isStaffFreeForBooking(
-            providerId, row.scheduledDate, row.scheduledTime, serviceIds,
-            serviceDurationMin, bufferMin, assignedStaffId, id, manager,
-          );
-          if (check.teamMode) {
-            if (check.free) {
-              resolvedStaffId = assignedStaffId;
-            } else {
-              const pick = await this.staffService.pickFreeStaffForBooking(
-                providerId, row.scheduledDate, row.scheduledTime, serviceIds,
-                serviceDurationMin, bufferMin, id, manager,
-              );
-              if (!pick.staffId) throw new NoStaffAvailableException();
-              resolvedStaffId = pick.staffId;
-            }
-          }
-        } else {
-          // Legacy booking (no person yet): auto-pick when a team is available, but a
-          // legacy booking that finds nobody stays NULL and is still confirmed.
-          const pick = await this.staffService.pickFreeStaffForBooking(
-            providerId, row.scheduledDate, row.scheduledTime, serviceIds,
-            serviceDurationMin, bufferMin, id, manager,
-          );
-          if (pick.teamMode) resolvedStaffId = pick.staffId ?? null;
-        }
+        // override never undoes a reassignment that landed before the lock. The person
+        // decision lives in the shared helper (also used by the reschedule re-confirm).
+        const resolvedStaffId = await this.resolveStaffForConfirm(
+          manager, providerId, row, serviceIds, serviceDurationMin, bufferMin, requestedStaffId,
+        );
 
         if (resolvedStaffId !== undefined) row.staffId = resolvedStaffId;
         row.status = BookingStatus.CONFIRMED;
@@ -1570,39 +1688,8 @@ export class BookingsService {
       return this.findOne(id, user);
     }
 
-    let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
-
-    const bookingAfter = await this.loadFullBooking(id);
-    if (bookingAfter?.provider) {
-      notificationTasks.push({
-        context: 'booking acceptance',
-        payload: {
-          userId: bookingAfter.clientId,
-          type: 'booking_confirmed',
-          titleDe: 'Buchung bestätigt ✓',
-          titleEn: 'Booking Confirmed ✓',
-          bodyDe: `Dein Termin mit ${bookingAfter.provider.businessName} am ${bookingAfter.scheduledDate} wurde bestätigt`,
-          bodyEn: `Your appointment with ${bookingAfter.provider.businessName} on ${bookingAfter.scheduledDate} is confirmed`,
-          data: { screen: `/(client)/appointments/${bookingAfter.id}`, bookingId: bookingAfter.id },
-        },
-      });
-    }
-
-    if (notificationTasks.length > 0 && bookingAfter) {
-      try {
-        await this.fireNotificationsAndUpdateFlags(bookingAfter.id, notificationTasks);
-      } catch (err) {
-        this.logger.error(
-          `Notification dispatch failed for booking ${bookingAfter.id}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
-
-    // HAI-18 §5: after the confirmation committed, decide new/moved/reassigned against the
-    // fresh row + the `staffEmailed*` record. Fire-and-forget, never fails this action.
-    await this.staffMailService.onBookingStateChanged(id);
+    // Spec 1.0.7 §3.3: client push + HAI-18 staff mail, shared with the auto-confirmed create.
+    await this.runConfirmedBookingSideEffects(id);
 
     return this.findOne(id, user);
   }

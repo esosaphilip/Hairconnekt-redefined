@@ -401,6 +401,7 @@ describe('T28: Salon & Barbershop A1 — admin panel read-only Team section', ()
 
     const expectedKeys = [
       'ageConfirmedAt',
+      'autoAcceptBookings',
       'avatarUrl',
       'businessName',
       'city',
@@ -425,6 +426,8 @@ describe('T28: Salon & Barbershop A1 — admin panel read-only Team section', ()
     expect(res.body.providerType).toBe(ProviderType.FREELANCER);
     expect(res.body.servicesCount).toBe(services.length);
     expect(res.body.user.email).toBe(user.email);
+    // HAI-50: the per-provider auto-accept switch is exposed on the admin detail and defaults off.
+    expect(res.body.autoAcceptBookings).toBe(false);
   }));
 
   // ── 6. auth: same as the existing admin routes ─────────────────────────────

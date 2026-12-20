@@ -17,6 +17,7 @@ import { User } from '../entities/user.entity';
 import { Service } from '../entities/service.entity';
 import { ProviderAdminDto } from './dto/provider-admin.dto';
 import { ProviderStatusReasonDto } from './dto/provider-status-reason.dto';
+import { ProviderAutoAcceptDto } from './dto/provider-auto-accept.dto';
 import { ProviderIdentityVerificationDto } from './dto/provider-identity-verification.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 import type { Request, Response } from 'express';
@@ -90,6 +91,7 @@ export class AdminProvidersController {
       .addSelect('user.email', 'userEmail')
       .addSelect('user.phone', 'userPhone')
       .addSelect('user.isEmailVerified', 'userIsEmailVerified')
+      .addSelect('provider.autoAcceptBookings', 'autoAcceptBookings')
       .addSelect('COUNT(service.id)', 'servicesCount')
       .groupBy('provider.id')
       .addGroupBy('user.id')
@@ -174,6 +176,7 @@ export class AdminProvidersController {
       .addSelect('user.email', 'userEmail')
       .addSelect('user.phone', 'userPhone')
       .addSelect('user.isEmailVerified', 'userIsEmailVerified')
+      .addSelect('provider.autoAcceptBookings', 'autoAcceptBookings')
       .addSelect('COUNT(service.id)', 'servicesCount')
       .where('provider.id = :id', { id })
       .groupBy('provider.id')
@@ -291,6 +294,60 @@ export class AdminProvidersController {
         actorUserId: admin.id,
         actorRole: admin.role,
         action: 'admin.provider.approve',
+        targetType: 'provider',
+        targetId: provider.id,
+        outcome: 'failure',
+        request: req,
+        beforeState,
+        afterState: null,
+        metadata: {
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+      throw error;
+    }
+  }
+
+  /**
+   * Spec 1.0.7 §3.3: the admin toggle for a provider's auto-accept setting. Writes an audit
+   * entry like the other admin provider actions and returns the updated detail.
+   */
+  @Patch(':id/auto-accept')
+  async setAutoAccept(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() admin: User,
+    @Req() req: AuthRequest,
+    @Body() body: ProviderAutoAcceptDto,
+  ) {
+    const provider = await this.providerRepo.findOne({
+      where: { id },
+      select: ['id', 'autoAcceptBookings'],
+    });
+    if (!provider) throw new NotFoundException('Provider not found');
+
+    const beforeState = { autoAcceptBookings: provider.autoAcceptBookings ?? false };
+
+    try {
+      const res = await this.providerRepo.update(id, { autoAcceptBookings: body.enabled });
+      if (!res.affected) throw new NotFoundException('Provider not found');
+
+      await this.auditService.record({
+        actorUserId: admin.id,
+        actorRole: admin.role,
+        action: 'admin.provider.auto_accept',
+        targetType: 'provider',
+        targetId: provider.id,
+        request: req,
+        beforeState,
+        afterState: { autoAcceptBookings: body.enabled },
+      });
+
+      return this.findOne(id);
+    } catch (error) {
+      await this.auditService.record({
+        actorUserId: admin.id,
+        actorRole: admin.role,
+        action: 'admin.provider.auto_accept',
         targetType: 'provider',
         targetId: provider.id,
         outcome: 'failure',

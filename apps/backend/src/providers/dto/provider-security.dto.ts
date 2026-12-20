@@ -67,6 +67,11 @@ export class UpdateProviderProfileDto {
   @Min(0)
   @Max(240)
   bufferMinutes?: number;
+
+  /** Spec 1.0.7 §3.3: provider-controlled auto-accept switch. */
+  @IsOptional()
+  @IsBoolean()
+  autoAcceptBookings?: boolean;
 }
 
 export class AvailabilityDayDto {
