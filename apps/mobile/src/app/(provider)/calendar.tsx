@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, ScrollView, ActivityIndicator, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
@@ -12,6 +12,10 @@ import { debugError } from '@/utils/logger';
 import { apiJson, getApiMessage } from '@/services/apiClient';
 import { mapHttpError } from '@/utils/error-messages';
 import { getBookingLocation } from '@/utils/bookingLocation';
+import { useSetupStatus } from '@/hooks/useSetupStatus';
+import { listStaff } from '@/services/teamService';
+import type { Staff } from '@/types/team';
+import { bookingPersonLine, filterBookingsByStaff } from '@/utils/teamOwnerBookings';
 
 interface BookingItem {
   id: string;
@@ -21,6 +25,7 @@ interface BookingItem {
   totalPrice: number;
   client: { firstName: string; lastName: string };
   services: { name: string; durationMin: number; price: number }[];
+  staff?: { id: string; displayName?: string | null } | null;
 }
 
 interface BlockItem {
@@ -50,10 +55,34 @@ export default function ProviderCalendarScreen() {
   const [bookings, setBookings] = useState<BookingItem[]>([]);
   const [blocks, setBlocks] = useState<BlockItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const setup = useSetupStatus();
+  const [staffList, setStaffList] = useState<Staff[]>([]);
+  const [staffFilter, setStaffFilter] = useState<string | null>(null);
 
   useEffect(() => {
     loadData();
   }, [currentMonth]);
+
+  // Team mode only: the chips of the calendar person filter.
+  useEffect(() => {
+    if (!setup.teamMode) {
+      setStaffList([]);
+      setStaffFilter(null);
+      return;
+    }
+    let active = true;
+    (async () => {
+      try {
+        const staff = await listStaff();
+        if (active) setStaffList(Array.isArray(staff) ? staff : []);
+      } catch (error) {
+        debugError('Provider calendar staff load failed', error);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [setup.teamMode]);
 
   const loadData = async () => {
     setIsLoading(true);
@@ -221,6 +250,11 @@ export default function ProviderCalendarScreen() {
   };
 
   const { dayBookings, dayBlocks } = getSelectedDayItems();
+
+  // Team mode only: „Alle" (null) keeps every booking, a chip narrows to one person.
+  const visibleDayBookings = setup.teamMode
+    ? filterBookingsByStaff(dayBookings, staffFilter)
+    : dayBookings;
   
   const potentialEarnings = dayBookings
     .filter(b => b.status === 'CONFIRMED' || b.status === 'COMPLETED' || b.status === 'IN_PROGRESS')
@@ -271,7 +305,49 @@ export default function ProviderCalendarScreen() {
 
         <Text style={styles.earningsText}>{t('dashboardEarnings')}: €{formatAmount(potentialEarnings, lang)}</Text>
 
-        {dayBookings.length === 0 && dayBlocks.length === 0 ? (
+        {setup.teamMode && staffList.length > 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.filterScroll}
+            contentContainerStyle={styles.filterRow}
+          >
+            <TouchableOpacity
+              style={[styles.filterChip, staffFilter === null && styles.filterChipActive]}
+              onPress={() => setStaffFilter(null)}
+              accessibilityRole="radio"
+              accessibilityState={{ selected: staffFilter === null }}
+            >
+              <Text style={[styles.filterChipText, staffFilter === null && styles.filterChipTextActive]}>
+                {t('ownerBookFilterAll')}
+              </Text>
+            </TouchableOpacity>
+            {staffList.map((member) => {
+              const active = staffFilter === member.id;
+              return (
+                <TouchableOpacity
+                  key={member.id}
+                  style={[styles.filterChip, active && styles.filterChipActive]}
+                  onPress={() => setStaffFilter(member.id)}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={member.displayName}
+                >
+                  <View style={[styles.filterDot, active && styles.filterDotActive]}>
+                    <Text style={[styles.filterDotText, active && styles.filterDotTextActive]}>
+                      {(member.displayName || '?').charAt(0).toUpperCase()}
+                    </Text>
+                  </View>
+                  <Text style={[styles.filterChipText, active && styles.filterChipTextActive]} numberOfLines={1}>
+                    {member.displayName}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        )}
+
+        {visibleDayBookings.length === 0 && dayBlocks.length === 0 ? (
           <Text style={styles.emptyText}>{t('calendarNoAppts')}</Text>
         ) : (
           <>
@@ -297,7 +373,7 @@ export default function ProviderCalendarScreen() {
               </View>
             ))}
 
-            {dayBookings.map(booking => {
+            {visibleDayBookings.map(booking => {
               const bookLoc = getBookingLocation(booking, 'provider', {
                 tNote: t('bookingLocationAfterAccepting'),
                 tNotProvided: t('bookingLocationNoAddress'),
@@ -333,6 +409,23 @@ export default function ProviderCalendarScreen() {
                     </View>
                   </View>
                   <Text style={styles.bookingClient}>{booking.client?.firstName} {booking.client?.lastName}</Text>
+                  {(() => {
+                    const line = bookingPersonLine({
+                      teamMode: setup.teamMode,
+                      staff: booking.staff ?? null,
+                    });
+                    if (line.kind === 'name') {
+                      return (
+                        <Text style={styles.bookingPerson}>
+                          {t('ownerBookPersonWith').replace('{name}', line.name)}
+                        </Text>
+                      );
+                    }
+                    if (line.kind === 'open') {
+                      return <Text style={styles.bookingPerson}>{t('ownerBookPersonOpen')}</Text>;
+                    }
+                    return null;
+                  })()}
                   <View style={styles.bookingServiceRow}>
                     <View style={styles.serviceChip}>
                       <Text style={styles.serviceChipText}>{booking.services?.[0]?.name || 'Service'}</Text>
@@ -425,6 +518,34 @@ const styles = StyleSheet.create({
   agendaDateHeading: { fontFamily: fonts.bodyBold, fontSize: fontSizes.lg, color: colors.primary, marginBottom: spacing.xxs },
   earningsText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.sm, color: colors.teal, marginBottom: spacing.lg },
 
+  filterScroll: { flexGrow: 0, marginBottom: spacing.md },
+  filterRow: { flexDirection: 'row', gap: spacing.xs, paddingRight: spacing.lg },
+  filterChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xxs,
+    height: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: borderRadius.pill,
+    borderWidth: spacing.unit,
+    borderColor: colors.border,
+    backgroundColor: colors.background,
+  },
+  filterChipActive: { backgroundColor: colors.primary, borderColor: colors.primary },
+  filterChipText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.sm, color: colors.textSecondary },
+  filterChipTextActive: { color: colors.background, fontFamily: fonts.bodyBold },
+  filterDot: {
+    width: spacing.l,
+    height: spacing.l,
+    borderRadius: borderRadius.full,
+    backgroundColor: colors.primaryLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterDotActive: { backgroundColor: colors.background },
+  filterDotText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.xxs, color: colors.primary },
+  filterDotTextActive: { color: colors.primary },
+
   emptyText: { textAlign: 'center', fontFamily: fonts.body, color: colors.textSecondary, marginTop: spacing.xl },
 
   blockCard: {
@@ -460,6 +581,7 @@ const styles = StyleSheet.create({
   bookingHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: spacing.xxs },
   bookingTime: { fontFamily: fonts.bodyBold, fontSize: fontSizes.lg, color: colors.textPrimary },
   bookingClient: { fontFamily: fonts.body, fontSize: fontSizes.sm, color: colors.textSecondary, marginBottom: spacing.sm },
+  bookingPerson: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.sm, color: colors.primary, marginTop: -spacing.xs, marginBottom: spacing.sm },
   bookingServiceRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   serviceChip: { backgroundColor: colors.surface, paddingHorizontal: spacing.s, paddingVertical: spacing.xxs, borderRadius: borderRadius.sm + borderRadius.xs + spacing.xxxs },
   serviceChipText: { fontFamily: fonts.body, fontSize: fontSizes.xs, color: colors.textSecondary },
