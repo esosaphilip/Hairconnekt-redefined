@@ -764,4 +764,149 @@ describe('T29: 1.0.7 auto-accept — provider setting, confirm at create, idempo
     const adminRejected = await adminSetAutoAccept(adminToken, provider.id, { enabled: null });
     expect(adminRejected.status).toBe(400);
   }));
+
+  // ═════════════════════════ HAI-54 — round 2 CodeRabbit fixes ═════════════════════
+
+  it('21. a team reschedule of a legacy unassigned booking with nobody free → PENDING with staffId null', runTest(async () => {
+    const { provider, services, staff, clientToken } = await salonWithTeam(['Anna']);
+
+    const created = await postBooking(clientToken, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+      staffId: staff[0].id,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.PENDING);
+
+    // A legacy unassigned booking: no person stored yet.
+    await ctx.dataSource.query('UPDATE bookings SET "staffId" = NULL WHERE id = $1', [
+      created.body.booking.id,
+    ]);
+
+    await setAutoAccept(provider.id, true);
+    const staffService = ctx.module.get(StaffService) as any;
+    // Nobody is free for the new slot, so the legacy pick returns no person.
+    jest
+      .spyOn(staffService, 'pickFreeStaffForBooking')
+      .mockResolvedValue({ teamMode: true, staffId: null });
+
+    const moved = await reschedule(clientToken, created.body.booking.id, {
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+    }).expect(200);
+    expect(moved.body.status).toBe(BookingStatus.PENDING);
+
+    const row = await bookingRow(created.body.booking.id);
+    expect(row.status).toBe(BookingStatus.PENDING);
+    expect(row.staffId).toBeNull();
+  }));
+
+  it('22. a legacy booking holding a foreign service is not auto-confirmed on reschedule (stays PENDING)', runTest(async () => {
+    const { provider: providerA, services: servicesA } = await classicProvider();
+    const { services: servicesB } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+
+    const created = await postBooking(token, {
+      providerId: providerA.id,
+      serviceIds: [servicesA[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.PENDING);
+
+    // Simulate a legacy booking that (before the ownership fix) holds another provider's service.
+    await ctx.dataSource.query(
+      'UPDATE booking_services SET "servicesId" = $1 WHERE "bookingsId" = $2',
+      [servicesB[0].id, created.body.booking.id],
+    );
+
+    await setAutoAccept(providerA.id, true);
+    const moved = await reschedule(token, created.body.booking.id, {
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+    }).expect(200);
+    expect(moved.body.status).toBe(BookingStatus.PENDING);
+
+    const row = await bookingRow(created.body.booking.id);
+    expect(row.status).toBe(BookingStatus.PENDING);
+  }));
+
+  it('23. a profile PATCH does not undo an admin auto-accept toggle made in between', runTest(async () => {
+    const { provider, token } = await classicProvider();
+    await setAutoAccept(provider.id, true);
+
+    // While the PATCH runs (after it loads the row, before it saves), an admin flips the flag.
+    // The geocoder runs in exactly that window, so use it to simulate the change.
+    const geocoder = ctx.fakeGeocodingService as any;
+    const original = geocoder.geocodeAddress.bind(geocoder);
+    jest.spyOn(geocoder, 'geocodeAddress').mockImplementation(async (addr: any) => {
+      await setAutoAccept(provider.id, false);
+      return original(addr);
+    });
+
+    await patchProviderMe(token, { street: 'Neue Straße' }).expect(200);
+
+    // The admin's change survives; the stale snapshot must not be written back.
+    expect(await autoAcceptOf(provider.id)).toBe(false);
+  }));
+
+  it('24. a replay after the service was deactivated still returns the stored booking; a new booking rejects it', runTest(async () => {
+    const { provider, services } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+    const body = {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    };
+
+    const first = await postBooking(token, body).expect(201);
+
+    // The service is deactivated after the first request.
+    await ctx.dataSource.getRepository(Service).update(services[0].id, { isActive: false });
+
+    // The replay of the SAME request still returns the stored booking.
+    const replay = await postBooking(token, body).expect(201);
+    expect(replay.body.booking.id).toBe(first.body.booking.id);
+
+    // A NEW booking with the inactive service is still rejected.
+    const fresh = await postBooking(token, { ...body, scheduledTime: '13:00' });
+    expect(fresh.status).toBe(400);
+  }));
+
+  it('25. runConfirmedBookingSideEffects on a CANCELLED booking sends no confirmation push', runTest(async () => {
+    const { provider, services } = await classicProvider();
+    await setAutoAccept(provider.id, true);
+    const { user: clientUser, token: clientToken } = await createTestClient(ctx.dataSource);
+
+    const created = await postBooking(clientToken, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.CONFIRMED);
+
+    const before = (await notificationsFor(clientUser.id)).filter(
+      (n) => n.type === 'booking_confirmed',
+    ).length;
+    expect(before).toBe(1);
+
+    await ctx.dataSource
+      .getRepository(Booking)
+      .update(created.body.booking.id, { status: BookingStatus.CANCELLED });
+
+    const bookingsService = ctx.module.get(BookingsService) as any;
+    await bookingsService.runConfirmedBookingSideEffects(created.body.booking.id);
+
+    const after = (await notificationsFor(clientUser.id)).filter(
+      (n) => n.type === 'booking_confirmed',
+    ).length;
+    expect(after).toBe(before);
+  }));
 });

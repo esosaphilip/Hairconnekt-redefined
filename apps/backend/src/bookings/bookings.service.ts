@@ -695,6 +695,19 @@ export class BookingsService {
     return provider.autoAcceptBookings === true ? BookingStatus.CONFIRMED : BookingStatus.PENDING;
   }
 
+  /**
+   * HAI-54 #4: a NEW booking must not use a service that is no longer active. This runs after
+   * the idempotent replay lookup so a replay of an existing booking still succeeds even when
+   * its service was deactivated after the first request.
+   */
+  private assertServicesActive(services: Service[]): void {
+    if (services.some((service) => !service.isActive)) {
+      throw new BadRequestException(
+        'Eine oder mehrere Leistungen gehören nicht zu diesem Anbieter.',
+      );
+    }
+  }
+
   async createBooking(clientId: string, dto: CreateBookingDto) {
     const actor = { id: clientId, role: UserRole.CLIENT };
     await this.access.authorizeBooking(actor, 'booking:create', undefined, {
@@ -714,14 +727,15 @@ export class BookingsService {
       throw new BadRequestException('scheduledTime must be in HH:MM format');
     }
 
-    // HAI-53 #1: only this provider's OWN active services may be booked. Without the
+    // HAI-53 #1 / HAI-54 #4: only this provider's OWN services may be booked. Without the
     // provider filter a client could send provider A with provider B's service ids and get
     // B's prices/durations on an A booking — with auto-accept it would even be committed
-    // CONFIRMED on the spot.
+    // CONFIRMED on the spot. The ownership check runs here, BEFORE the idempotent replay
+    // lookup; the `isActive` check is deferred (see `assertServicesActive`) so a replay of an
+    // existing booking still succeeds when its service was deactivated after the first request.
     const services = await this.serviceRepo.findBy({
       id: In(serviceIds),
       providerId,
-      isActive: true,
     });
     if (services.length !== serviceIds.length) {
       throw new BadRequestException(
@@ -838,6 +852,9 @@ export class BookingsService {
           };
         }
 
+        // HAI-54 #4: no replay → a NEW booking must not use an inactive service.
+        this.assertServicesActive(services);
+
         // Spec 1.0.7 §3.3 — one shared engine decides the team member. Classic
         // providers get `teamMode:false` and keep the provider-wide conflict check.
         const staffResolution = await this.staffService.resolveStaffForBooking(
@@ -939,6 +956,9 @@ export class BookingsService {
             booking: toBookingResponse((full ?? idempotentBooking) as Booking, actor),
           };
         }
+
+        // HAI-54 #4: no replay → a NEW booking must not use an inactive service.
+        this.assertServicesActive(services);
 
         // Same shared engine as the transactional path (spec 1.0.7 §3.3).
         const staffResolution = await this.staffService.resolveStaffForBooking(
@@ -1234,7 +1254,15 @@ export class BookingsService {
           booking.scheduledDate = dto.scheduledDate;
           booking.scheduledTime = dto.scheduledTime;
 
-          if (initialBooking.provider?.autoAcceptBookings === true) {
+          // HAI-54 #2: auto-confirm only when every service on the booking still belongs to
+          // this provider and is active. A legacy booking holding a foreign or deactivated
+          // service falls back to today's PENDING so the owner decides.
+          const servicesBookable = (initialBooking.services ?? []).every(
+            (service) =>
+              service.providerId === initialBooking.providerId && service.isActive,
+          );
+
+          if (initialBooking.provider?.autoAcceptBookings === true && servicesBookable) {
             // Spec 1.0.7 §3.3: an auto-accept provider keeps the moved booking CONFIRMED,
             // re-running the accept-style staff check inside the same locks. If that confirm
             // step fails the move stays and the booking falls back to today's PENDING — the
@@ -1255,6 +1283,11 @@ export class BookingsService {
                 bufferMin,
                 null,
               );
+              // HAI-54 #1: for a legacy unassigned team booking `resolveStaffForConfirm`
+              // returns null when nobody is free. That must NOT be stored CONFIRMED with no
+              // person — throw so it falls back to PENDING (per-person absences are checked
+              // by the engine). `acceptBooking`'s null behaviour is left unchanged.
+              if (resolvedStaffId === null) throw new NoStaffAvailableException();
               if (resolvedStaffId !== undefined) booking.staffId = resolvedStaffId;
               booking.status = BookingStatus.CONFIRMED;
               autoConfirmedHere = true;
@@ -1620,7 +1653,10 @@ export class BookingsService {
     let notificationTasks: Array<{ context: string; payload: NotificationPayload }> = [];
 
     const bookingAfter = await this.loadFullBooking(bookingId);
-    if (bookingAfter?.provider) {
+    // HAI-54 #5: push „Buchung bestätigt" only when the reloaded row is still CONFIRMED — a
+    // booking cancelled in between must not tell the client it was confirmed. The staff mail
+    // below already decides its own copy from the fresh row.
+    if (bookingAfter?.provider && bookingAfter.status === BookingStatus.CONFIRMED) {
       notificationTasks.push({
         context: 'booking acceptance',
         payload: {
