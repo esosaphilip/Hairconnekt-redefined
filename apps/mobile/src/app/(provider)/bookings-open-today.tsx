@@ -67,9 +67,8 @@ export default function BookingsOpenTodayScreen() {
   // Load every page of today's bookings — `GET /bookings?today=true` is
   // paginated (default 20, newest first), so a single call misses the rest.
   const loadBookings = useCallback(async () => {
-    try {
-      setLoading(true);
-      setLoadError(false);
+    const load = async (): Promise<void> => {
+      const requestDay = berlinNow(new Date()).today;
       const all: OpenTodayBooking[] = [];
       let page = 1;
       while (true) {
@@ -82,8 +81,19 @@ export default function BookingsOpenTodayScreen() {
         if (!hasMoreBookings({ page, limit: BOOKINGS_PAGE_LIMIT, total })) break;
         page += 1;
       }
+      // A slow load can cross midnight in Berlin; those rows belong to another
+      // day. Drop them and load again for the day that is current now.
+      if (berlinNow(new Date()).today !== requestDay) {
+        return load();
+      }
       setBookings(all);
-      dayRef.current = berlinNow(new Date()).today;
+      dayRef.current = requestDay;
+    };
+
+    try {
+      setLoading(true);
+      setLoadError(false);
+      await load();
     } catch (error) {
       debugError('Provider open-today bookings load failed', error);
       setLoadError(true);
@@ -159,13 +169,12 @@ export default function BookingsOpenTodayScreen() {
   const completeAll = async () => {
     try {
       setIsBulkCompleting(true);
-      const nextStates: Record<string, BulkRowState> = {};
       const toComplete: string[] = [];
       for (const booking of remaining) {
         if (needsStartIds.has(booking.id)) {
           const started = await startBookingRow(booking.id);
           if (!started) {
-            nextStates[booking.id] = 'error';
+            setRowStates((prev) => ({ ...prev, [booking.id]: 'error' }));
             continue;
           }
         }
@@ -173,12 +182,13 @@ export default function BookingsOpenTodayScreen() {
       }
       if (toComplete.length > 0) {
         // The endpoint accepts at most 50 ids per call (DTO @ArrayMaxSize(50)).
+        // Merge every chunk into the row state as it arrives so a later chunk
+        // throwing does not hide the rows an earlier chunk already completed.
         for (const chunk of chunkBookingIds(toComplete)) {
           const result = await bulkCompleteBookings(chunk);
-          Object.assign(nextStates, mapBulkCompleteResults(result));
+          setRowStates((prev) => ({ ...prev, ...mapBulkCompleteResults(result) }));
         }
       }
-      setRowStates((prev) => ({ ...prev, ...nextStates }));
       setShowConfirm(false);
     } catch (error) {
       debugError('Provider open-today bulk complete failed', error);

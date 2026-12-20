@@ -4,6 +4,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { colors, fonts, fontSizes, spacing, borderRadius, shadows, layout } from '../../theme';
 import { PrimaryButton } from '../../components/PrimaryButton';
+import { GermanErrorBanner } from '../../components/GermanErrorBanner';
 import { tokenStorage } from '../../utils/token-storage';
 import { bookingStatus, bookingStatusLabel } from '../../utils/booking-status';
 import { useLanguage } from '@/contexts/LanguageContext';
@@ -38,6 +39,7 @@ export default function ProviderDashboardScreen() {
     avgRating: 0.0,
   });
   const [todayBookings, setTodayBookings] = useState<any[]>([]);
+  const [todayBookingsError, setTodayBookingsError] = useState(false);
   const [unreadNotificationsCount, setUnreadNotificationsCount] = useState(0);
   const [now, setNow] = useState<Date>(new Date());
   const [serviceCount, setServiceCount] = useState<number | null>(null);
@@ -49,7 +51,8 @@ export default function ProviderDashboardScreen() {
   // Load every page of today's bookings — `GET /bookings?today=true` is
   // paginated (default 20, newest first), so one call misses the rest.
   const loadTodayBookings = useCallback(async () => {
-    try {
+    const load = async (): Promise<void> => {
+      const requestDay = berlinNow(new Date()).today;
       const all: any[] = [];
       let page = 1;
       while (true) {
@@ -62,10 +65,34 @@ export default function ProviderDashboardScreen() {
         if (!hasMoreBookings({ page, limit: BOOKINGS_PAGE_LIMIT, total })) break;
         page += 1;
       }
+      // A late response from before Berlin midnight would overwrite today with
+      // the previous day's rows; drop it and load again for the day current now.
+      if (berlinNow(new Date()).today !== requestDay) {
+        return load();
+      }
       setTodayBookings(all);
-      dayRef.current = berlinNow(new Date()).today;
+      dayRef.current = requestDay;
+    };
+
+    try {
+      await load();
+      setTodayBookingsError(false);
     } catch (error) {
       debugError('Provider dashboard today bookings load failed', error);
+      setTodayBookingsError(true);
+    }
+  }, []);
+
+  // Refresh just the stats (no spinner) — used after a booking is started so the
+  // "next appointment" card drops the booking the owner just began.
+  const loadStats = useCallback(async () => {
+    try {
+      const statsRes: any = await apiJson('/providers/me/stats', { auth: true });
+      if (statsRes) {
+        setStats(statsRes.data ?? statsRes);
+      }
+    } catch (error) {
+      debugError('Provider dashboard stats load failed', error);
     }
   }, []);
 
@@ -218,6 +245,7 @@ export default function ProviderDashboardScreen() {
       
       if (response.ok) {
         loadTodayBookings(); // Reload to get updated status
+        loadStats(); // The started booking must leave the "next appointment" card
       }
     } catch (error) {
       debugError('Provider booking start failed', error);
@@ -466,7 +494,14 @@ export default function ProviderDashboardScreen() {
           </TouchableOpacity>
         </View>
 
-        {todayBookings.length > 0 ? (
+        {todayBookingsError ? (
+          <GermanErrorBanner
+            visible={todayBookingsError}
+            message={t('dashboardLoadError')}
+            actionLabel={t('appointmentsRetry')}
+            onAction={loadTodayBookings}
+          />
+        ) : todayBookings.length > 0 ? (
           todayBookings.map((booking) => {
             const bookLoc = getBookingLocation(booking, 'provider', {
               tNote: t('bookingLocationAfterAccepting'),

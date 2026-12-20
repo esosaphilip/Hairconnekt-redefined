@@ -161,7 +161,10 @@ export function bookingDurationMinutes<T extends BookingTiming>(booking: T): num
   for (const service of booking.services ?? []) {
     if (typeof service?.durationMin === 'number') sum += service.durationMin;
   }
-  return sum;
+  // The backend floors the summed service duration at 30 minutes
+  // (`bookings.service.ts` `sumServiceDurationMin`: `Math.max(total, 30)`), so the
+  // open-today filter must use the same minimum or a short booking looks shorter than it is.
+  return Math.max(sum, 30);
 }
 
 /** Minutes-of-day of "start + duration" (NaN when the start time is unparseable). */
