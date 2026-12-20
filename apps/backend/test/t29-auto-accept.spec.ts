@@ -20,6 +20,7 @@ import { StaffSchedule } from '../src/entities/staff-schedule.entity';
 import { Booking, BookingStatus } from '../src/entities/booking.entity';
 import { Notification } from '../src/entities/notification.entity';
 import { BookingsService } from '../src/bookings/bookings.service';
+import { StaffService } from '../src/providers/staff.service';
 import { PUBLIC_PROVIDER_PROFILE_KEYS } from '../src/providers/public-provider';
 import { fakeMailer } from './fake-services';
 
@@ -561,5 +562,206 @@ describe('T29: 1.0.7 auto-accept — provider setting, confirm at create, idempo
     await setAutoAccept(provider.id, true);
     const after = await getPublicProfile(provider.id).expect(200);
     expect(after.body.autoAcceptBookings).toBe(true);
+  }));
+
+  // ═════════════════════════ HAI-53 — CodeRabbit fixes ═════════════════════
+
+  const FOREIGN_SERVICE_MESSAGE = 'Eine oder mehrere Leistungen gehören nicht zu diesem Anbieter.';
+
+  it('14. a service from another provider is rejected with 400 and no booking (auto-accept off and on)', runTest(async () => {
+    const { provider: providerA } = await classicProvider();
+    const { provider: providerB, services: servicesB } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+
+    const foreignOff = await postBooking(token, {
+      providerId: providerA.id,
+      serviceIds: [servicesB[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    });
+    expect(foreignOff.status).toBe(400);
+    expect(foreignOff.body.message).toBe(FOREIGN_SERVICE_MESSAGE);
+
+    await setAutoAccept(providerA.id, true);
+    const foreignOn = await postBooking(token, {
+      providerId: providerA.id,
+      serviceIds: [servicesB[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+      isMobile: false,
+    });
+    expect(foreignOn.status).toBe(400);
+    expect(foreignOn.body.message).toBe(FOREIGN_SERVICE_MESSAGE);
+
+    const count = await ctx.dataSource
+      .getRepository(Booking)
+      .count({ where: { providerId: providerA.id } });
+    expect(count).toBe(0);
+  }));
+
+  it('15. an inactive service is rejected with 400', runTest(async () => {
+    const { provider, services } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+    await ctx.dataSource.getRepository(Service).update(services[0].id, { isActive: false });
+
+    const res = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(FOREIGN_SERVICE_MESSAGE);
+    expect(
+      await ctx.dataSource.getRepository(Booking).count({ where: { providerId: provider.id } }),
+    ).toBe(0);
+  }));
+
+  it('16. reschedule of an already-CONFIRMED booking with auto-accept off → PENDING, no confirm side effects', runTest(async () => {
+    const { provider, services, staff, clientUser, clientToken } = await salonWithTeam(['Anna']);
+    await setAutoAccept(provider.id, true);
+    await setStaffEmail(staff[0].id, 'anna@example.test');
+
+    const created = await postBooking(clientToken, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+      staffId: staff[0].id,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.CONFIRMED);
+
+    const pushesAfterCreate = (await notificationsFor(clientUser.id)).filter(
+      (n) => n.type === 'booking_confirmed',
+    ).length;
+    const mailsAfterCreate = mailsTo('anna@example.test').length;
+    expect(pushesAfterCreate).toBe(1);
+    expect(mailsAfterCreate).toBe(1);
+
+    await setAutoAccept(provider.id, false);
+    const moved = await reschedule(clientToken, created.body.booking.id, {
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+    }).expect(200);
+    expect(moved.body.status).toBe(BookingStatus.PENDING);
+
+    // This operation did NOT confirm, so it must add no confirm push and no staff mail.
+    const pushesAfterMove = (await notificationsFor(clientUser.id)).filter(
+      (n) => n.type === 'booking_confirmed',
+    ).length;
+    expect(pushesAfterMove).toBe(pushesAfterCreate);
+    expect(mailsTo('anna@example.test').length).toBe(mailsAfterCreate);
+  }));
+
+  it('17. an auto-confirmed reschedule uses the "(automatisch bestätigt)" owner copy', runTest(async () => {
+    const { provider, services } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+
+    const created = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.PENDING);
+
+    await setAutoAccept(provider.id, true);
+    const moved = await reschedule(token, created.body.booking.id, {
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+    }).expect(200);
+    expect(moved.body.status).toBe(BookingStatus.CONFIRMED);
+
+    const ownerResched = (await notificationsFor(provider.userId)).filter(
+      (n) => n.type === 'booking_rescheduled',
+    );
+    expect(ownerResched.length).toBe(1);
+    expect(ownerResched[0].titleDe).toBe('Termin verschoben (automatisch bestätigt)');
+    expect(ownerResched[0].titleEn).toBe('Appointment moved (confirmed automatically)');
+  }));
+
+  it('18. a database error while re-confirming on reschedule is rethrown, not hidden as PENDING', runTest(async () => {
+    const { provider, services } = await classicProvider();
+    const { token } = await createTestClient(ctx.dataSource);
+
+    const created = await postBooking(token, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.PENDING);
+
+    await setAutoAccept(provider.id, true);
+    const staffService = ctx.module.get(StaffService) as any;
+    jest
+      .spyOn(staffService, 'pickFreeStaffForBooking')
+      .mockRejectedValue(new Error('db boom'));
+
+    const moved = await reschedule(token, created.body.booking.id, {
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+    });
+    expect(moved.status).toBe(500);
+
+    // The whole move rolled back: the row keeps its original time and status.
+    const row = await bookingRow(created.body.booking.id);
+    expect(row.scheduledTime).toBe('11:00:00');
+    expect(row.status).toBe(BookingStatus.PENDING);
+  }));
+
+  it('19. NoStaffAvailable while re-confirming falls back to PENDING and keeps the booking', runTest(async () => {
+    const { provider, services, staff, clientToken } = await salonWithTeam(['Anna']);
+    await setAutoAccept(provider.id, true);
+
+    const created = await postBooking(clientToken, {
+      providerId: provider.id,
+      serviceIds: [services[0].id],
+      scheduledDate: WED(),
+      scheduledTime: '11:00',
+      isMobile: false,
+      staffId: staff[0].id,
+    }).expect(201);
+    expect(created.body.booking.status).toBe(BookingStatus.CONFIRMED);
+
+    const staffService = ctx.module.get(StaffService) as any;
+    // 1st call = the move's own conflict check (passes); later calls = the re-confirm (nobody free).
+    jest
+      .spyOn(staffService, 'isStaffFreeForBooking')
+      .mockResolvedValueOnce({ teamMode: true, eligible: true, free: true })
+      .mockResolvedValue({ teamMode: true, eligible: true, free: false });
+    jest
+      .spyOn(staffService, 'pickFreeStaffForBooking')
+      .mockResolvedValue({ teamMode: true, staffId: null });
+
+    const moved = await reschedule(clientToken, created.body.booking.id, {
+      scheduledDate: WED(),
+      scheduledTime: '13:00',
+    }).expect(200);
+    expect(moved.body.status).toBe(BookingStatus.PENDING);
+
+    const row = await bookingRow(created.body.booking.id);
+    expect(row.status).toBe(BookingStatus.PENDING);
+    expect(row.scheduledTime).toBe('13:00:00');
+  }));
+
+  it('20. PATCH /providers/me rejects autoAcceptBookings: null with 400 (omitting stays allowed)', runTest(async () => {
+    const { provider, token } = await classicProvider();
+
+    const rejected = await patchProviderMe(token, { autoAcceptBookings: null });
+    expect(rejected.status).toBe(400);
+
+    // Omitting the field is still fine.
+    await patchProviderMe(token, { businessName: 'Still Fine' }).expect(200);
+
+    // The admin DTO also rejects null.
+    const { token: adminToken } = await createTestAdmin(ctx.dataSource);
+    const adminRejected = await adminSetAutoAccept(adminToken, provider.id, { enabled: null });
+    expect(adminRejected.status).toBe(400);
   }));
 });

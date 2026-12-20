@@ -714,9 +714,19 @@ export class BookingsService {
       throw new BadRequestException('scheduledTime must be in HH:MM format');
     }
 
-    const services = await this.serviceRepo.findBy({ id: In(serviceIds) });
+    // HAI-53 #1: only this provider's OWN active services may be booked. Without the
+    // provider filter a client could send provider A with provider B's service ids and get
+    // B's prices/durations on an A booking — with auto-accept it would even be committed
+    // CONFIRMED on the spot.
+    const services = await this.serviceRepo.findBy({
+      id: In(serviceIds),
+      providerId,
+      isActive: true,
+    });
     if (services.length !== serviceIds.length) {
-      throw new BadRequestException('One or more services could not be resolved');
+      throw new BadRequestException(
+        'Eine oder mehrere Leistungen gehören nicht zu diesem Anbieter.',
+      );
     }
 
     const providerData = await this.providerRepo.findOne({
@@ -734,6 +744,10 @@ export class BookingsService {
     }
 
     const bufferMin = providerData.bufferMinutes ?? 0;
+
+    // HAI-53 #2: decide the confirm side effects from THIS operation's own decision, set
+    // where the status is set — not from a later read another request could have changed.
+    const autoConfirmed = this.initialBookingStatus(providerData) === BookingStatus.CONFIRMED;
 
     // Fix HAI-12 #8: team mode decides whether the replay must also match the requested
     // person. Normalised to lower case (NULL = "Keine Präferenz").
@@ -996,9 +1010,8 @@ export class BookingsService {
     }
 
     const fullBooking = await this.loadFullBooking(savedBookingId);
-    // Spec 1.0.7 §3.3: an auto-confirmed create tells the provider the booking was confirmed
-    // automatically; every other create keeps today's request wording.
-    const autoConfirmed = fullBooking?.status === BookingStatus.CONFIRMED;
+    // Spec 1.0.7 §3.3 / HAI-53 #2: `autoConfirmed` is the operation's own decision (above),
+    // not a re-read of the row.
 
     if (fullBooking?.provider?.userId && fullBooking?.client) {
       notificationTasks.push({
@@ -1184,6 +1197,10 @@ export class BookingsService {
     // row, never from the read above. A concurrent day move retries once on the row's new
     // date (§A.2).
     let rescheduleStaffId: string | null = initialBooking.staffId;
+    // HAI-53 #2: whether THIS operation confirmed the moved booking — decided where the
+    // status is set below, used for the owner copy and the confirm side effects. A booking
+    // that was already CONFIRMED only counts when this move confirmed it again.
+    let autoConfirmedHere = false;
 
     try {
       await this.withLockedBookingForMove(
@@ -1222,6 +1239,12 @@ export class BookingsService {
             // re-running the accept-style staff check inside the same locks. If that confirm
             // step fails the move stays and the booking falls back to today's PENDING — the
             // booking is never lost.
+            //
+            // HAI-53 #4: only the *staff-availability* failures (nobody free) fall back to
+            // PENDING. Any other error — a database failure, for instance — must be rethrown
+            // so it surfaces as a real error instead of being hidden behind a broken-
+            // transaction save (25P02). `resolveStaffForConfirm` is called with a null
+            // requested staff id, so `StaffNotAvailableException` cannot be thrown here.
             try {
               const resolvedStaffId = await this.resolveStaffForConfirm(
                 manager,
@@ -1234,7 +1257,9 @@ export class BookingsService {
               );
               if (resolvedStaffId !== undefined) booking.staffId = resolvedStaffId;
               booking.status = BookingStatus.CONFIRMED;
-            } catch {
+              autoConfirmedHere = true;
+            } catch (err) {
+              if (!(err instanceof NoStaffAvailableException)) throw err;
               booking.status = BookingStatus.PENDING;
               // HAI-16 §B.7: becoming PENDING again restarts the team request-expiry clock.
               booking.pendingSince = new Date();
@@ -1293,10 +1318,20 @@ export class BookingsService {
         payload: {
           userId: bookingAfter.provider.userId,
           type: 'booking_rescheduled',
-          titleDe: 'Terminverschiebung angefragt',
-          titleEn: 'Reschedule Requested',
-          bodyDe: `${bookingAfter.client.firstName} möchte den Termin auf ${dto.scheduledDate} um ${dto.scheduledTime} Uhr verschieben`,
-          bodyEn: `${bookingAfter.client.firstName} wants to reschedule to ${dto.scheduledDate} at ${dto.scheduledTime}`,
+          // HAI-53 #3: an auto-confirmed move tells the provider it is already confirmed
+          // (no approval needed); the PENDING fallback keeps today's request wording.
+          titleDe: autoConfirmedHere
+            ? 'Termin verschoben (automatisch bestätigt)'
+            : 'Terminverschiebung angefragt',
+          titleEn: autoConfirmedHere
+            ? 'Appointment moved (confirmed automatically)'
+            : 'Reschedule Requested',
+          bodyDe: autoConfirmedHere
+            ? `${bookingAfter.client.firstName} hat den Termin auf ${dto.scheduledDate} um ${dto.scheduledTime} Uhr verschoben`
+            : `${bookingAfter.client.firstName} möchte den Termin auf ${dto.scheduledDate} um ${dto.scheduledTime} Uhr verschieben`,
+          bodyEn: autoConfirmedHere
+            ? `${bookingAfter.client.firstName} moved the appointment to ${dto.scheduledDate} at ${dto.scheduledTime}`
+            : `${bookingAfter.client.firstName} wants to reschedule to ${dto.scheduledDate} at ${dto.scheduledTime}`,
           data: { screen: `/(provider)/booking-request/${bookingAfter.id}`, bookingId: bookingAfter.id },
         },
       });
@@ -1314,9 +1349,9 @@ export class BookingsService {
       }
     }
 
-    // Spec 1.0.7 §3.3: a reschedule the provider auto-accepts fires the same client push +
-    // staff mail (the staff mail decides „verschoben" vs „neu zugeteilt" on its own).
-    if (bookingAfter?.status === BookingStatus.CONFIRMED) {
+    // Spec 1.0.7 §3.3 / HAI-53 #2: a reschedule fires the same client push + staff mail only
+    // when THIS move confirmed it (the staff mail decides „verschoben" vs „neu zugeteilt").
+    if (autoConfirmedHere && bookingAfter) {
       await this.runConfirmedBookingSideEffects(bookingAfter.id);
     }
 
