@@ -35,6 +35,7 @@ import {
   rowsNeedingStart,
 } from '@/utils/teamOwnerBookings';
 import type { BulkRowState } from '@/utils/teamOwnerBookings';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 interface OpenTodayBooking {
   id: string;
@@ -52,6 +53,12 @@ export default function BookingsOpenTodayScreen() {
   const { lang, t } = useLanguage();
   const setup = useSetupStatus();
   const locale = lang === 'en' ? 'en-US' : 'de-DE';
+
+  // Android hardware back must land where the in-app close button goes (HAI-56).
+  const goBackToHome = () => {
+    router.replace('/(provider)');
+  };
+  useHardwareBack(goBackToHome);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -211,7 +218,7 @@ export default function BookingsOpenTodayScreen() {
         <Text style={styles.headerTitle}>{t('ownerBookOpenTitle')}</Text>
         <TouchableOpacity
           style={styles.closeButton}
-          onPress={() => router.replace('/(provider)')}
+          onPress={goBackToHome}
           accessibilityRole="button"
           accessibilityLabel={t('ownerBookClose')}
         >

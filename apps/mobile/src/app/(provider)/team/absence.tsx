@@ -25,6 +25,7 @@ import { formatAbsenceRange } from '@/utils/teamFormat';
 import { fillTemplate } from '@/utils/teamOwner';
 import { todayIso } from '@/utils/teamOwnerData';
 import type { AbsenceReason, Staff, StaffBookingSummary } from '@/types/team';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 const REASONS: AbsenceReason[] = ['Urlaub', 'Krank', 'Sonstiges'];
 
@@ -46,6 +47,12 @@ export default function OwnerTeamAbsenceScreen() {
   const { t, lang } = useLanguage();
   const { staffId } = useLocalSearchParams<{ staffId?: string }>();
   const locale = lang === 'en' ? 'en-US' : 'de-DE';
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToTeam = () => {
+    router.replace('/(provider)/team');
+  };
+  useHardwareBack(goBackToTeam);
 
   const [staff, setStaff] = useState<Staff[]>([]);
   const [who, setWho] = useState<string>(staffId || '');
@@ -185,7 +192,7 @@ export default function OwnerTeamAbsenceScreen() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.replace('/(provider)/team')}
+          onPress={goBackToTeam}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

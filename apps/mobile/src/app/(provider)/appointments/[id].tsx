@@ -45,6 +45,7 @@ import {
 } from '@/utils/teamOwnerBookings';
 import { InitialsAvatar } from '@/components/team/owner/InitialsAvatar';
 import { ReassignSheet } from '@/components/team/owner/ReassignSheet';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 type BackendCancelReason = 'Krank' | 'Notfall' | 'Sonstiges';
 
@@ -111,6 +112,12 @@ export default function ProviderAppointmentDetailScreen() {
   const locale = lang === 'en' ? 'en-US' : 'de-DE';
   const bookingId = String(id ?? '');
   const insets = useSafeAreaInsets();
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToCalendar = () => {
+    router.replace('/(provider)/calendar');
+  };
+  useHardwareBack(goBackToCalendar);
   
   const [loading, setLoading] = useState(true);
   const [booking, setBooking] = useState<ProviderAppointment | null>(null);
@@ -384,7 +391,7 @@ export default function ProviderAppointmentDetailScreen() {
       <SafeAreaView style={styles.safeContainer}>
         <View style={styles.header}>
           <TouchableOpacity
-            onPress={() => router.replace('/(provider)/calendar')}
+            onPress={goBackToCalendar}
             accessibilityRole="button"
             accessibilityLabel={t('back')}
           >
@@ -406,7 +413,7 @@ export default function ProviderAppointmentDetailScreen() {
     <SafeAreaView style={styles.safeContainer}>
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.replace('/(provider)/calendar')}
+          onPress={goBackToCalendar}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

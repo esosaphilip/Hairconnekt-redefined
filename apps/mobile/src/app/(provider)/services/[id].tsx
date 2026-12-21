@@ -7,6 +7,7 @@ import { PrimaryButton } from '../../../components/PrimaryButton';
 import { GermanErrorBanner } from '../../../components/GermanErrorBanner';
 import { apiJson } from '@/services/apiClient';
 import { useLanguage } from '@/contexts/LanguageContext';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 export default function ProviderServiceEditScreen() {
   const router = useRouter();
@@ -14,6 +15,13 @@ export default function ProviderServiceEditScreen() {
   const { id } = useLocalSearchParams();
   const isNew = id === 'new';
   const serviceId = Array.isArray(id) ? id[0] : id;
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToServices = () => {
+    router.replace('/(provider)/services');
+  };
+  useHardwareBack(goBackToServices);
+
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -142,7 +150,7 @@ export default function ProviderServiceEditScreen() {
       <View style={styles.topBar}>
         <TouchableOpacity
           style={styles.backBtn}
-          onPress={() => router.replace('/(provider)/services')}
+          onPress={goBackToServices}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

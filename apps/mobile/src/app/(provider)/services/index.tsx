@@ -8,10 +8,18 @@ import { useLanguage } from '@/contexts/LanguageContext';
 import { formatAmount } from '@/utils/format';
 import { GermanErrorBanner } from '@/components/GermanErrorBanner';
 import { apiFetch, apiJson } from '@/services/apiClient';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 export default function ProviderServicesListScreen() {
   const router = useRouter();
   const { t, lang } = useLanguage();
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToProfile = () => {
+    router.replace('/(provider)/profile');
+  };
+  useHardwareBack(goBackToProfile);
+
   const [categories, setCategories] = useState<{ [id: string]: string }>({});
   const [services, setServices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -118,7 +126,7 @@ export default function ProviderServicesListScreen() {
       <View style={styles.topBar}>
         <TouchableOpacity
           style={styles.backBtn}
-          onPress={() => router.replace('/(provider)/profile')}
+          onPress={goBackToProfile}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

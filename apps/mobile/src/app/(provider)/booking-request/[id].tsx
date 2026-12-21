@@ -23,6 +23,7 @@ import {
   staffMissingBookedServices,
 } from '@/utils/teamOwnerBookings';
 import { ReassignSheet } from '@/components/team/owner/ReassignSheet';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 type BookingParticipant = {
   id: string;
@@ -70,6 +71,12 @@ export default function BookingRequestScreen() {
   const { id } = useLocalSearchParams();
   const { lang, t } = useLanguage();
   const bookingId = String(id ?? '');
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToCalendar = () => {
+    router.replace('/(provider)/calendar');
+  };
+  useHardwareBack(goBackToCalendar);
 
   const [booking, setBooking] = useState<BookingDetail | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -245,7 +252,7 @@ export default function BookingRequestScreen() {
     return (
       <SafeAreaView style={styles.centerContainer}>
         <Text style={styles.errorText}>{error || t('appointmentsNotFound')}</Text>
-        <TouchableOpacity style={styles.backButtonCenter} onPress={() => router.replace('/(provider)/calendar')}>
+        <TouchableOpacity style={styles.backButtonCenter} onPress={goBackToCalendar}>
           <Text style={styles.backButtonText}>{t('back')}</Text>
         </TouchableOpacity>
       </SafeAreaView>
@@ -295,7 +302,7 @@ export default function BookingRequestScreen() {
     <SafeAreaView style={styles.safeContainer}>
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.replace('/(provider)/calendar')}
+          onPress={goBackToCalendar}
           style={styles.backButton}
           accessibilityRole="button"
           accessibilityLabel={t('back')}

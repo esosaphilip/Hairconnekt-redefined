@@ -11,6 +11,7 @@ import { listPublicStaff } from '@/services/teamService';
 import { buildStepPlan, buildBookingStepPath, stepCounterFor, reconcileStaffPick, resolveBookingStaffId } from '@/utils/teamClient';
 import { formatAbsenceRange } from '@/utils/teamFormat';
 import type { PublicStaffListItem } from '@/types/team';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 const normalizeParam = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? value[0] ?? '' : value ?? '';
@@ -158,6 +159,8 @@ export default function ClientBookingStaff() {
   const goToServices = () => {
     router.push(buildBookingStepPath('services', { providerId: providerIdValue }) as any);
   };
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  useHardwareBack(goToServices);
 
   const renderHeader = () => (
     <View style={styles.header}>

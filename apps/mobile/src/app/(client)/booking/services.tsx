@@ -11,6 +11,7 @@ import { ApiError, apiJson } from '@/services/apiClient';
 import { tokenStorage } from '@/utils/token-storage';
 import { listPublicStaff } from '@/services/teamService';
 import { buildStepPlan } from '@/utils/teamClient';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 type BookingService = {
   id: string;
@@ -40,6 +41,12 @@ export default function ClientBookingServices() {
   const { providerId } = useLocalSearchParams<{ providerId: string }>();
   const { t, lang } = useLanguage();
   const providerIdValue = normalizeParam(providerId);
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToProvider = () => {
+    router.push(`/(client)/provider/${providerIdValue}` as any);
+  };
+  useHardwareBack(goBackToProvider);
 
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState('');
@@ -267,7 +274,7 @@ export default function ClientBookingServices() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.push(`/(client)/provider/${providerIdValue}` as any)}
+          onPress={goBackToProvider}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >
