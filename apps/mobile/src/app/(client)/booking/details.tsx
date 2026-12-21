@@ -16,6 +16,7 @@ import { formatShortDate } from '@/utils/teamFormat';
 import type { CreateBookingInput } from '@/types/team';
 import { SlotTakenSheet } from '@/components/team/client/SlotTakenSheet';
 import { tokenStorage } from '@/utils/token-storage';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 type SavedAddress = {
   id: string;
@@ -436,6 +437,9 @@ export default function BookingDetails() {
       }) as any,
     );
   };
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  useHardwareBack(goToDateTimeStep);
 
   // Screen 21: "Andere Zeit wählen" returns to the date & time step.
   const handleChooseOtherTime = () => {

@@ -11,6 +11,7 @@ import { GermanErrorBanner } from '../../../components/GermanErrorBanner';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { apiFetch, apiJson } from '@/services/apiClient';
 import { debugError } from '@/utils/logger';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 type PickedImageAsset = {
   uri: string;
@@ -74,6 +75,13 @@ type CancellationPolicy = '24h' | '48h' | '72h';
 export default function EditProfileScreen() {
   const router = useRouter();
   const { t } = useLanguage();
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToProfile = () => {
+    router.replace('/(provider)/profile');
+  };
+  useHardwareBack(goBackToProfile);
+
   const businessNameRef = useRef<TextInput>(null);
   const bioRef = useRef<TextInput>(null);
   const streetRef = useRef<TextInput>(null);
@@ -261,7 +269,7 @@ export default function EditProfileScreen() {
       {/* Header */}
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.replace('/(provider)/profile')}
+          onPress={goBackToProfile}
           style={styles.headerButton}
           accessibilityRole="button"
           accessibilityLabel={t('back')}

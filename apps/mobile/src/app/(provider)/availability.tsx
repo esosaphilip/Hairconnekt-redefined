@@ -10,6 +10,7 @@ import { useLanguage } from '@/contexts/LanguageContext';
 import { apiJson } from '@/services/apiClient';
 import { fillTemplate } from '@/utils/teamOwner';
 import type { AvailabilityUpdateResponse } from '@/types/team';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 const UI_DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
 const BUFFER_OPTIONS = [0, 15, 30, 45, 60];
 
@@ -24,6 +25,13 @@ export default function AvailabilityScreen() {
   const router = useRouter();
   const { lang, t } = useLanguage();
   const locale = lang === 'en' ? 'en-US' : 'de-DE';
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToProfile = () => {
+    router.replace('/(provider)/profile');
+  };
+  useHardwareBack(goBackToProfile);
+
   const dayNames = [
     t('availabilityDaySun'),
     t('availabilityDayMon'),
@@ -178,7 +186,7 @@ export default function AvailabilityScreen() {
     <SafeAreaView style={styles.safeContainer}>
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => router.replace('/(provider)/profile')}
+          onPress={goBackToProfile}
           style={styles.backButton}
           accessibilityRole="button"
           accessibilityLabel={t('back')}

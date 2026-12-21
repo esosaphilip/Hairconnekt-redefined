@@ -25,10 +25,17 @@ import { emailStatusLabelKey, formatAbsenceRange, workingDaysLabel } from '@/uti
 import { servicesNobodyOffers, staffStatus, currentAbsence } from '@/utils/teamOwner';
 import { loadProviderServices, todayIso, type ProviderServiceLite } from '@/utils/teamOwnerData';
 import type { Staff } from '@/types/team';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 export default function OwnerTeamListScreen() {
   const router = useRouter();
   const { t, lang } = useLanguage();
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToProfile = () => {
+    router.replace('/(provider)/profile');
+  };
+  useHardwareBack(goBackToProfile);
 
   const [staff, setStaff] = useState<Staff[]>([]);
   const [services, setServices] = useState<ProviderServiceLite[]>([]);
@@ -91,7 +98,7 @@ export default function OwnerTeamListScreen() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.replace('/(provider)/profile')}
+          onPress={goBackToProfile}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >

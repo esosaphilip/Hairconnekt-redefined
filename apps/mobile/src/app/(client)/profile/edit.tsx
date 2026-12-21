@@ -9,6 +9,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { apiFetch, apiJson } from '@/services/apiClient';
 import { debugError } from '@/utils/logger';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 type PickedImageAsset = {
   uri: string;
@@ -33,6 +34,12 @@ const inferFileName = (uri: string, fallback: string): string => {
 export default function ClientProfileEditScreen() {
   const router = useRouter();
   const { lang, t } = useLanguage();
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToProfile = () => {
+    router.replace('/(client)/profile');
+  };
+  useHardwareBack(goBackToProfile);
 
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -188,7 +195,7 @@ export default function ClientProfileEditScreen() {
       >
         <View style={styles.header}>
           <TouchableOpacity
-            onPress={() => router.replace('/(client)/profile')}
+            onPress={goBackToProfile}
             style={styles.backButton}
             accessibilityRole="button"
             accessibilityLabel={t('back')}

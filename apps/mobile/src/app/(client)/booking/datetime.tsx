@@ -9,6 +9,7 @@ import { useLanguage } from '@/contexts/LanguageContext';
 import { ApiError } from '@/services/apiClient';
 import { getSlots } from '@/services/teamService';
 import { buildBookingStepPath, shouldShowNextFreeDay } from '@/utils/teamClient';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 type BookingSlot = {
   time?: string | null;
@@ -333,6 +334,9 @@ export default function ClientBookingDateTime() {
     }
     router.push(buildBookingStepPath('services', { providerId: providerIdValue }) as any);
   };
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  useHardwareBack(goToPreviousStep);
 
   const renderCalendarDays = () => {
     const blanks: CalendarCell[] = [];

@@ -43,6 +43,7 @@ import {
   type ProviderServiceLite,
 } from '@/utils/teamOwnerData';
 import type { Staff, StaffBookingSummary, StaffScheduleDay, StaffScheduleDayInput } from '@/types/team';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 
 const UI_DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
 
@@ -70,6 +71,13 @@ const toInputDays = (schedule: StaffScheduleDay[]): StaffScheduleDayInput[] => {
 export default function OwnerTeamEditScreen() {
   const router = useRouter();
   const { t, lang } = useLanguage();
+
+  // Android hardware back must land where the in-app back arrow goes (HAI-56).
+  const goBackToTeam = () => {
+    router.replace('/(provider)/team');
+  };
+  useHardwareBack(goBackToTeam);
+
   const { id } = useLocalSearchParams<{ id: string }>();
   const locale = lang === 'en' ? 'en-US' : 'de-DE';
 
@@ -341,7 +349,7 @@ export default function OwnerTeamEditScreen() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.replace('/(provider)/team')}
+          onPress={goBackToTeam}
           accessibilityRole="button"
           accessibilityLabel={t('back')}
         >
