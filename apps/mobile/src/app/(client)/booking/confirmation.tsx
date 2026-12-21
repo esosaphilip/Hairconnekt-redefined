@@ -8,6 +8,7 @@ import { formatAmount } from '@/utils/format';
 import { apiJson } from '@/services/apiClient';
 import { GermanErrorBanner } from '@/components/GermanErrorBanner';
 import { bookingStaffDisplay } from '@/utils/teamClient';
+import { shouldShowProviderConfirmStep } from '@/utils/autoAccept';
 import { debugError } from '@/utils/logger';
 
 const DEFAULT_AVATAR = require('../../../assets/avatar-placeholder.jpg');
@@ -39,6 +40,7 @@ type BookingConfirmationStaff = {
 
 type BookingConfirmationPayload = {
   bookingNumber?: string;
+  status?: string;
   provider?: BookingConfirmationProvider;
   services?: BookingConfirmationService[];
   scheduledDate?: string;
@@ -98,6 +100,8 @@ export default function BookingConfirmation() {
   const dateStr = booking?.scheduledDate || new Date().toISOString().split('T')[0];
   const timeStr = booking?.scheduledTime || '12:00';
   const totalPrice = booking?.totalPrice || 0;
+  // Auto-accepted bookings arrive already CONFIRMED, so the "provider confirms" step is moot.
+  const showConfirmStep = shouldShowProviderConfirmStep(booking?.status);
 
   // Screen 22 — the assigned team member, or the "assigned by the salon" placeholder.
   // The placeholder is a team-flow affordance only, so it needs the `teamMode=1` carried
@@ -239,16 +243,18 @@ export default function BookingConfirmation() {
             </View>
           </View>
           
-          <View style={styles.stepItem}>
-            <View style={styles.stepCircle}><Text style={styles.stepNumber}>2</Text></View>
-            <View style={styles.stepTexts}>
-              <Text style={styles.stepMainText}>{t('bookingProviderConfirms')}</Text>
-              <Text style={styles.stepSubText}>{t('bookingWithinHour')}</Text>
+          {showConfirmStep && (
+            <View style={styles.stepItem}>
+              <View style={styles.stepCircle}><Text style={styles.stepNumber}>2</Text></View>
+              <View style={styles.stepTexts}>
+                <Text style={styles.stepMainText}>{t('bookingProviderConfirms')}</Text>
+                <Text style={styles.stepSubText}>{t('bookingWithinHour')}</Text>
+              </View>
             </View>
-          </View>
+          )}
           
           <View style={styles.stepItem}>
-            <View style={styles.stepCircle}><Text style={styles.stepNumber}>3</Text></View>
+            <View style={styles.stepCircle}><Text style={styles.stepNumber}>{showConfirmStep ? '3' : '2'}</Text></View>
             <View style={styles.stepTexts}>
               <Text style={styles.stepMainText}>{t('bookingReminder')}</Text>
               <Text style={styles.stepSubText}>{t('bookingAutomatic')}</Text>

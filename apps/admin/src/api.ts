@@ -224,6 +224,8 @@ export type AdminProvider = {
   identityVerifiedAt?: string | null;
   identityVerificationMethod?: 'video_call' | 'id_upload' | null;
   ageConfirmedAt?: string | null;
+  /** Auto-accept (HAI-50/HAI-51): provider confirms new bookings instantly. */
+  autoAcceptBookings?: boolean;
   user?: AdminUserSummary | null;
   /** Read-only team view (HAI-23); present on the provider detail response only. */
   teamMode?: boolean;
@@ -341,6 +343,11 @@ export async function getProviderById(id: string): Promise<AdminProvider> {
 
 export async function approveProvider(id: string) {
   const res = await api.patch(`/admin/providers/${id}/approve`);
+  return res.data;
+}
+
+export async function setProviderAutoAccept(id: string, enabled: boolean) {
+  const res = await api.patch(`/admin/providers/${id}/auto-accept`, { enabled });
   return res.data;
 }
 

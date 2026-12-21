@@ -15,6 +15,7 @@ import { ApiError, apiJson } from '@/services/apiClient';
 import { debugLog } from '@/utils/logger';
 import { tokenStorage } from '@/utils/token-storage';
 import { cancellationWindowHours } from '@/utils/cancellationWindow';
+import { shouldShowInstantBookingBadge } from '../../../utils/autoAccept';
 import { formatAbsenceRange } from '../../../utils/teamFormat';
 import type { PublicTeamMember } from '../../../types/team';
 
@@ -70,6 +71,7 @@ type ProviderProfileData = {
   responseTime?: string | null;
   cancellationPolicy?: string | null;
   isVerified?: boolean | null;
+  autoAcceptBookings?: boolean | null;
   userId?: string | null;
   user?: { id?: string | null } | null;
   teamMode?: boolean | null;
@@ -339,6 +341,11 @@ export default function ProviderProfile() {
           {provider.isVerified === true && (
             <View style={styles.verifiedBadgeRow}>
               <IdentityVerifiedBadge size="md" />
+            </View>
+          )}
+          {shouldShowInstantBookingBadge(provider.autoAcceptBookings) && (
+            <View style={styles.instantBadge}>
+              <Text style={styles.instantBadgeText}>{t('clientInstantBookingBadge')}</Text>
             </View>
           )}
           <View style={styles.statsRow}>
@@ -624,6 +631,14 @@ const styles = StyleSheet.create({
   
   infoSection: { alignItems: 'center', paddingHorizontal: spacing.xl, marginBottom: spacing.lg },
   verifiedBadgeRow: { marginBottom: spacing.xs },
+  instantBadge: {
+    backgroundColor: colors.tealLight,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xxxs,
+    borderRadius: borderRadius.md,
+    marginBottom: spacing.xs,
+  },
+  instantBadgeText: { fontFamily: fonts.bodyBold, fontSize: fontSizes.xs, color: colors.teal },
   businessName: { fontFamily: fonts.heading, fontSize: fontSizes.xxl, color: colors.primary, marginBottom: spacing.xs, textAlign: 'center' },
   statsRow: { flexDirection: 'row', alignItems: 'center', marginBottom: spacing.xs },
   statsText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.sm, color: colors.textSecondary, marginLeft: spacing.sm },

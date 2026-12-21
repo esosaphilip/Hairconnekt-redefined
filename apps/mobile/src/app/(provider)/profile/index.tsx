@@ -1,14 +1,15 @@
 import React, { useState, useCallback, useRef } from 'react';
-import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, ScrollView, ActivityIndicator, Image, Alert } from 'react-native';
+import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, ScrollView, ActivityIndicator, Image, Alert, Switch } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { colors, fonts, fontSizes, spacing, shadows, borderRadius, layout } from '../../../theme';
 import { tokenStorage } from '../../../utils/token-storage';
 import { AuthService } from '../../../services/authService';
-import { apiFetch, apiJson } from '@/services/apiClient';
+import { apiFetch, apiJson, ApiError } from '@/services/apiClient';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { formatReviewCount } from '@/utils/format';
+import { mapHttpError } from '@/utils/error-messages';
 import { debugError } from '@/utils/logger';
 import { signOutDestination } from '../../../utils/roleRouting';
 import { dismissAllThenReplace } from '../../../utils/useGroupRoleGuard';
@@ -42,6 +43,8 @@ export default function ProviderProfileHubScreen() {
   const [user, setUser] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
+  const [autoAccept, setAutoAccept] = useState(false);
+  const [isSavingAutoAccept, setIsSavingAutoAccept] = useState(false);
   // Only the first load shows the full-screen spinner; a focus reload keeps the current data.
   const loadedOnceRef = useRef(false);
 
@@ -53,7 +56,11 @@ export default function ProviderProfileHubScreen() {
         apiJson<any>('/users/me', { auth: true }).catch(() => null),
       ]);
 
-      if (pData) setProvider(pData.data || pData);
+      if (pData) {
+        const providerData = pData.data || pData;
+        setProvider(providerData);
+        setAutoAccept(providerData?.autoAcceptBookings === true);
+      }
       if (uData) setUser(uData.data || uData);
     } catch (error) {
       debugError('Provider profile hub load failed', error);
@@ -119,6 +126,27 @@ export default function ProviderProfileHubScreen() {
       debugError('Provider profile avatar upload failed', error);
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  // Optimistic toggle: flip immediately, PATCH /providers/me, revert + explain on failure.
+  const handleToggleAutoAccept = async (next: boolean) => {
+    const previous = autoAccept;
+    setAutoAccept(next);
+    setIsSavingAutoAccept(true);
+    try {
+      await apiJson('/providers/me', {
+        auth: true,
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoAcceptBookings: next }),
+      });
+    } catch (error) {
+      const status = error instanceof ApiError ? error.status : undefined;
+      setAutoAccept(previous);
+      Alert.alert(t('error'), mapHttpError(status, undefined, lang));
+    } finally {
+      setIsSavingAutoAccept(false);
     }
   };
 
@@ -289,6 +317,24 @@ export default function ProviderProfileHubScreen() {
             </View>
             <Feather name="chevron-right" size={fontSizes.xl} color={colors.textTertiary} />
           </TouchableOpacity>
+
+          <View style={[styles.menuCard, styles.autoAcceptCard]}>
+            <View style={[styles.menuCardLeft, styles.autoAcceptLeft]}>
+              <Text style={styles.menuCardText}>{t('providerAutoAcceptTitle')}</Text>
+              <Text style={styles.autoAcceptHint}>{t('providerAutoAcceptHint')}</Text>
+            </View>
+            <Switch
+              value={autoAccept}
+              onValueChange={handleToggleAutoAccept}
+              disabled={isSavingAutoAccept}
+              accessibilityRole="switch"
+              accessibilityLabel={t('providerAutoAcceptTitle')}
+              accessibilityState={{ checked: autoAccept, disabled: isSavingAutoAccept }}
+              trackColor={{ false: colors.borderStrong, true: colors.green }}
+              thumbColor={colors.background}
+              ios_backgroundColor={colors.borderStrong}
+            />
+          </View>
         </View>
 
         {/* SWITCH COMPONENT */}
@@ -389,6 +435,9 @@ const styles = StyleSheet.create({
   },
   menuCardLeft: { flexDirection: 'row', alignItems: 'center' },
   menuCardText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.md, color: colors.textPrimary },
+  autoAcceptCard: { height: 'auto', paddingVertical: spacing.md },
+  autoAcceptLeft: { flex: 1, flexDirection: 'column', alignItems: 'flex-start', marginRight: spacing.md },
+  autoAcceptHint: { fontFamily: fonts.body, fontSize: fontSizes.xs, color: colors.textMuted, marginTop: spacing.xxxs },
   newBadge: {
     backgroundColor: colors.coral,
     borderRadius: borderRadius.sm,
