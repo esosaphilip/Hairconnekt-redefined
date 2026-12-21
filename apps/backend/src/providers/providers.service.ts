@@ -421,21 +421,32 @@ export class ProvidersService {
   async updateMyProfile(userId: string, data: Record<string, any>): Promise<Provider> {
     const provider = await this.getMe(userId);
     const allowedFields = ['businessName', 'bio', 'street', 'houseNumber', 'city', 'postalCode',
-      'serviceRadius', 'languages', 'cancellationPolicy', 'bufferMinutes'];
+      'serviceRadius', 'languages', 'cancellationPolicy', 'bufferMinutes', 'autoAcceptBookings'];
     const addressFields = new Set(['street', 'houseNumber', 'city', 'postalCode']);
+    // HAI-54 #3: a targeted update — never write the whole loaded snapshot, or an admin change
+    // made between the load above and the save below (e.g. autoAcceptBookings) would be undone.
+    const patch: Record<string, any> = {};
     let addressChanged = false;
     for (const key of allowedFields) {
       if (data[key] !== undefined) {
-        (provider as any)[key] = data[key];
+        patch[key] = data[key];
         if (addressFields.has(key)) {
           addressChanged = true;
         }
       }
     }
     if (addressChanged) {
-      await this.syncProviderCoordinates(provider, true);
+      // Derive the coordinates from the NEW address (the geocoder runs here, in the window
+      // where a concurrent admin change could land) and persist only the derived lat/lng.
+      const addressSource = { ...provider, ...patch } as Provider;
+      await this.syncProviderCoordinates(addressSource, true);
+      patch.lat = addressSource.lat;
+      patch.lng = addressSource.lng;
     }
-    return this.providerRepo.save(provider);
+    if (Object.keys(patch).length > 0) {
+      await this.providerRepo.update(provider.id, patch);
+    }
+    return this.getMe(userId);
   }
 
 

@@ -1,11 +1,15 @@
-import { IsUUID, IsArray, IsString, IsBoolean, IsOptional, Matches, MaxLength, ValidateIf, IsNotEmpty } from 'class-validator';
+import { IsUUID, IsArray, ArrayNotEmpty, IsString, IsBoolean, IsOptional, Matches, MaxLength, ValidateIf, IsNotEmpty } from 'class-validator';
 import { Transform } from 'class-transformer';
 
 export class CreateBookingDto {
   @IsUUID()
   providerId: string;
 
+  // HAI-55: an empty list would pass the ownership count check (0 = 0) and, with
+  // auto-accept, create a CONFIRMED booking with no service — revealing the salon's
+  // exact address. Require at least one service id.
   @IsArray()
+  @ArrayNotEmpty()
   @IsUUID('all', { each: true })
   serviceIds: string[];
 
