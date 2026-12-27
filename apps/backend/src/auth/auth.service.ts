@@ -30,6 +30,21 @@ import { ResetPasswordDto } from './dto/reset-password.dto';
 import { GoogleAuthDto } from './dto/google-auth.dto';
 import { JwtPayload } from './strategies/jwt.strategy';
 
+/**
+ * BUG-109 (HAI-57) / HAI-61: a 6-digit code allows at most this many attempts.
+ * Each attempt is reserved atomically before the code is compared, so a correct
+ * guess on the last reserved attempt still works but a 6th attempt is locked.
+ */
+const MAX_CODE_ATTEMPTS = 5;
+
+/**
+ * BUG-109 (HAI-57): wrong and locked codes keep one generic message so a guesser
+ * cannot tell what went wrong. Once a code is locked, we additionally tell the
+ * user to request a new one.
+ */
+const TOO_MANY_ATTEMPTS_MESSAGE =
+  'Zu viele Versuche. Bitte fordere einen neuen Code an.';
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -445,8 +460,27 @@ export class AuthService {
       throw new GoneException('Code abgelaufen. Bitte fordere einen neuen an.');
     }
 
+    // BUG-109 (HAI-57/HAI-61): reserve the attempt BEFORE comparing, and only while
+    // below the limit. A single atomic statement means a burst of parallel guesses
+    // cannot all read the old count, pass the check, and then run bcrypt.compare —
+    // the code is locked as soon as the 5 slots are taken.
+    // TypeORM's Postgres driver returns `[rows, rowCount]` for UPDATE statements,
+    // so the returned rows are the first element of the tuple.
+    const [reservedRows]: [Array<{ failedAttempts: number }>, number] =
+      await this.passwordResetRepo.query(
+        `UPDATE "password_reset_requests" SET "failedAttempts" = "failedAttempts" + 1 WHERE "id" = $1 AND "failedAttempts" < $2 RETURNING "failedAttempts"`,
+        [req.id, MAX_CODE_ATTEMPTS],
+      );
+    if (!reservedRows || reservedRows.length === 0) {
+      throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+    }
+    const attempts = Number(reservedRows[0].failedAttempts);
+
     const ok = await bcrypt.compare(dto.otp, req.otpHash);
     if (!ok) {
+      if (attempts >= MAX_CODE_ATTEMPTS) {
+        throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+      }
       throw new BadRequestException('Ungültiger Code. Bitte versuche es erneut.');
     }
 
@@ -455,9 +489,11 @@ export class AuthService {
       .update(resetToken)
       .digest('hex');
 
-    req.resetTokenHash = resetTokenHash;
-    req.otpVerifiedAt = new Date();
-    await this.passwordResetRepo.save(req);
+    // Write only the fields this path sets — never rewrite the reserved counter.
+    await this.passwordResetRepo.update(req.id, {
+      resetTokenHash,
+      otpVerifiedAt: new Date(),
+    });
 
     return { resetToken };
   }
@@ -526,8 +562,27 @@ export class AuthService {
       throw new GoneException('Code abgelaufen. Bitte fordere einen neuen an.');
     }
 
+    // BUG-109 (HAI-57/HAI-61): reserve the attempt BEFORE comparing, and only while
+    // below the limit, so a burst of parallel guesses cannot all pass the check and
+    // then be compared. The success path below is a targeted update, so the reserved
+    // counter is never written back with a stale value.
+    // TypeORM's Postgres driver returns `[rows, rowCount]` for UPDATE statements,
+    // so the returned rows are the first element of the tuple.
+    const [reservedRows]: [Array<{ emailVerificationFailedAttempts: number }>, number] =
+      await this.userRepo.query(
+        `UPDATE "users" SET "emailVerificationFailedAttempts" = "emailVerificationFailedAttempts" + 1 WHERE "id" = $1 AND "emailVerificationFailedAttempts" < $2 RETURNING "emailVerificationFailedAttempts"`,
+        [user.id, MAX_CODE_ATTEMPTS],
+      );
+    if (!reservedRows || reservedRows.length === 0) {
+      throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+    }
+    const attempts = Number(reservedRows[0].emailVerificationFailedAttempts);
+
     const ok = await bcrypt.compare(code, user.emailVerificationCode);
     if (!ok) {
+      if (attempts >= MAX_CODE_ATTEMPTS) {
+        throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+      }
       throw new BadRequestException('Ungültiger Code.');
     }
 
@@ -592,6 +647,8 @@ export class AuthService {
       {
         emailVerificationCode: hashedCode,
         emailVerificationExpires: new Date(Date.now() + 30 * 60 * 1000),
+        // BUG-109 (HAI-57): a freshly issued code starts with a clean attempt count.
+        emailVerificationFailedAttempts: 0,
       },
     );
 
