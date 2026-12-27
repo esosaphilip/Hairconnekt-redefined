@@ -38,6 +38,10 @@ export class PasswordResetRequest {
   @Column({ type: 'timestamp', nullable: true })
   usedAt: Date | null;
 
+  /** BUG-109 (HAI-57): wrong OTP guesses for this request; ≥ 5 locks the code. */
+  @Column({ type: 'int', default: 0 })
+  failedAttempts: number;
+
   @CreateDateColumn()
   createdAt: Date;
 }

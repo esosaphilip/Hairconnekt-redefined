@@ -954,12 +954,14 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
 
     expect(await blockRepo.count()).toBe(2);
 
-    // Stack on top of B1, newest first: HAI-60 BUG-114 email-verification-sent-at
+    // Stack on top of B1, newest first: HAI-57 BUG-109 code failed-attempts
+    // (20261228000000, columns only), HAI-60 BUG-114 email-verification-sent-at
     // (20261227000000, column only), HAI-50 auto-accept (20261215000000, column only),
     // HAI-18 staff e-mail tracking (20261214000000, columns only), HAI-16 pendingSince
     // (20261213000000, column only), HAI-10 index (20261212000000, schema-only), then HAI-9
     // rollback-safety (20261211000000). The schema-only downs touch no data, so they are
     // undone first before the rollback-safety down() deletes the absence.
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-57 BUG-109 code failed-attempts (columns only)
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-60 BUG-114 email-verification-sent-at (column only)
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-50 auto-accept (column only)
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-18 staff e-mail tracking (columns only)
@@ -1299,14 +1301,16 @@ describe('T23: Salon & Barbershop B1 — feature switch, team model, owner endpo
     expect(await fkDeleteRule('FK_time_blocks_staffId')).toBe('CASCADE');
 
     // Migrations stacked on top of B1, newest first:
-    //   1. HAI-60 20261227000000 — users.emailVerificationSentAt (column only, no table)
-    //   2. HAI-50 20261215000000 — providers.autoAcceptBookings (column only, no table)
-    //   3. HAI-18 20261214000000 — bookings.staffEmailed* (columns only, no table)
-    //   4. HAI-16 20261213000000 — bookings.pendingSince (column only, no table)
-    //   5. HAI-10 20261212000000 — staff-aware active-slot index (indexes only, no table)
-    //   6. HAI-9  20261211000000 — schema-less (its down() only deletes staff absences)
-    //   7. HAI-8  20261210000000 — the B1 team tables
-    // The first six undos leave the team tables untouched; the seventh drops them.
+    //   1. HAI-57 20261228000000 — code failed-attempts (columns only, no table)
+    //   2. HAI-60 20261227000000 — users.emailVerificationSentAt (column only, no table)
+    //   3. HAI-50 20261215000000 — providers.autoAcceptBookings (column only, no table)
+    //   4. HAI-18 20261214000000 — bookings.staffEmailed* (columns only, no table)
+    //   5. HAI-16 20261213000000 — bookings.pendingSince (column only, no table)
+    //   6. HAI-10 20261212000000 — staff-aware active-slot index (indexes only, no table)
+    //   7. HAI-9  20261211000000 — schema-less (its down() only deletes staff absences)
+    //   8. HAI-8  20261210000000 — the B1 team tables
+    // The first seven undos leave the team tables untouched; the eighth drops them.
+    await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-57 code failed-attempts
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-60 email-verification-sent-at
     await ctx.dataSource.undoLastMigration({ transaction: 'each' }); // HAI-50 auto-accept
     expect(await relationExists('staff')).toBe(true);

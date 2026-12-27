@@ -51,6 +51,10 @@ export class User {
   @Column({ type: 'timestamptz', nullable: true, select: false })
   emailVerificationSentAt: Date | null;
 
+  /** BUG-109 (HAI-57): wrong guesses for the current verification code; ≥ 5 locks it. */
+  @Column({ type: 'int', default: 0 })
+  emailVerificationFailedAttempts: number;
+
   @Column({ type: 'boolean', default: false })
   isPhoneVerified: boolean;
 

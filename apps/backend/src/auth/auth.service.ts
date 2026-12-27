@@ -30,6 +30,17 @@ import { ResetPasswordDto } from './dto/reset-password.dto';
 import { GoogleAuthDto } from './dto/google-auth.dto';
 import { JwtPayload } from './strategies/jwt.strategy';
 
+/** BUG-109 (HAI-57): a 6-digit code is locked after this many wrong guesses. */
+const MAX_CODE_ATTEMPTS = 5;
+
+/**
+ * BUG-109 (HAI-57): wrong, expired and locked codes keep one generic message so
+ * a guesser cannot tell what went wrong. Once a code is locked, we additionally
+ * tell the user to request a new one.
+ */
+const TOO_MANY_ATTEMPTS_MESSAGE =
+  'Zu viele Versuche. Bitte fordere einen neuen Code an.';
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -441,12 +452,27 @@ export class AuthService {
       throw new BadRequestException('Ungültiger Code. Bitte versuche es erneut.');
     }
 
+    // BUG-109 (HAI-57): once a code collected the maximum number of wrong guesses
+    // it is locked — even the correct OTP is rejected until a new one is issued.
+    if (req.failedAttempts >= MAX_CODE_ATTEMPTS) {
+      throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+    }
+
     if (req.expiresAt < new Date()) {
       throw new GoneException('Code abgelaufen. Bitte fordere einen neuen an.');
     }
 
     const ok = await bcrypt.compare(dto.otp, req.otpHash);
     if (!ok) {
+      // Count the wrong guess atomically so concurrent attempts cannot slip past.
+      const rows: Array<{ failedAttempts: number }> = await this.passwordResetRepo.query(
+        `UPDATE "password_reset_requests" SET "failedAttempts" = "failedAttempts" + 1 WHERE "id" = $1 RETURNING "failedAttempts"`,
+        [req.id],
+      );
+      const attempts = Number(rows?.[0]?.failedAttempts ?? req.failedAttempts + 1);
+      if (attempts >= MAX_CODE_ATTEMPTS) {
+        throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+      }
       throw new BadRequestException('Ungültiger Code. Bitte versuche es erneut.');
     }
 
@@ -522,12 +548,30 @@ export class AuthService {
       return { ...auth, success: true, alreadyVerified: true };
     }
 
+    // BUG-109 (HAI-57): a code that hit the wrong-guess limit stays locked — even
+    // the correct code is rejected until a new one is requested.
+    if (user.emailVerificationFailedAttempts >= MAX_CODE_ATTEMPTS) {
+      throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+    }
+
     if (user.emailVerificationExpires < new Date()) {
       throw new GoneException('Code abgelaufen. Bitte fordere einen neuen an.');
     }
 
     const ok = await bcrypt.compare(code, user.emailVerificationCode);
     if (!ok) {
+      // Count the wrong guess atomically so concurrent attempts cannot slip past.
+      const rows: Array<{ emailVerificationFailedAttempts: number }> = await this.userRepo.query(
+        `UPDATE "users" SET "emailVerificationFailedAttempts" = "emailVerificationFailedAttempts" + 1 WHERE "id" = $1 RETURNING "emailVerificationFailedAttempts"`,
+        [user.id],
+      );
+      const attempts = Number(
+        rows?.[0]?.emailVerificationFailedAttempts ??
+          user.emailVerificationFailedAttempts + 1,
+      );
+      if (attempts >= MAX_CODE_ATTEMPTS) {
+        throw new BadRequestException(TOO_MANY_ATTEMPTS_MESSAGE);
+      }
       throw new BadRequestException('Ungültiger Code.');
     }
 
@@ -592,6 +636,8 @@ export class AuthService {
       {
         emailVerificationCode: hashedCode,
         emailVerificationExpires: new Date(Date.now() + 30 * 60 * 1000),
+        // BUG-109 (HAI-57): a freshly issued code starts with a clean attempt count.
+        emailVerificationFailedAttempts: 0,
       },
     );
 
