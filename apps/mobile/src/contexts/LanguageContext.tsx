@@ -160,6 +160,8 @@ export const BASE_TRANSLATIONS = {
   verifyEmailInvalidCode: { de: 'Ungültiger Code. Bitte versuche es erneut.', en: 'Invalid code. Please try again.' },
   verifyEmailExpiredCode: { de: 'Code abgelaufen. Bitte fordere einen neuen an.', en: 'Code expired. Please request a new one.' },
   verifyEmailTooManyRequests: { de: 'Du hast zu oft einen Code angefordert. Bitte versuche es später erneut.', en: 'You requested a code too many times. Please try again later.' },
+  verifyEmailDeliveryFailed: { de: 'Wir konnten die Bestätigungs-E-Mail nicht senden. Tippe auf "Code erneut senden", um es noch einmal zu versuchen.', en: 'We couldn\'t send your verification email. Tap "Resend code" to try again.' },
+  verifyEmailResendCooldown: { de: 'Du kannst in {time} einen neuen Code anfordern.', en: 'You can request a new code in {time}.' },
   yourEmailAddress: { de: 'deine E-Mail-Adresse', en: 'your email address' },
   enterYourEmail: { de: 'Bitte gib deine E-Mail-Adresse ein.', en: 'Please enter your email address.' },
   otpEnter6Digits: { de: 'Bitte gib den 6-stelligen Code ein.', en: 'Please enter the 6-digit code.' },

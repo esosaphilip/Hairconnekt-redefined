@@ -47,6 +47,10 @@ export class User {
   @Column({ type: 'timestamp', nullable: true, select: false })
   emailVerificationExpires: Date | null;
 
+  /** BUG-114 (HAI-60): set only after a verification email was sent successfully. */
+  @Column({ type: 'timestamptz', nullable: true, select: false })
+  emailVerificationSentAt: Date | null;
+
   @Column({ type: 'boolean', default: false })
   isPhoneVerified: boolean;
 
