@@ -195,6 +195,12 @@ export class AuthService {
     let emailDeliveryFailed = false;
     try {
       await this.sendVerificationEmail(user.email, user.firstName, verificationCode);
+      // BUG-114 (HAI-60): only a delivered email may start the resend cooldown.
+      user.emailVerificationSentAt = new Date();
+      await this.userRepo.update(
+        { id: user.id },
+        { emailVerificationSentAt: user.emailVerificationSentAt },
+      );
     } catch (err) {
       this.logger.error(
         'Verification email send failed',
@@ -545,7 +551,7 @@ export class AuthService {
     const email = String(emailRaw ?? '').toLowerCase();
     const user = await this.userRepo
       .createQueryBuilder('u')
-      .addSelect(['u.emailVerificationCode', 'u.emailVerificationExpires'])
+      .addSelect(['u.emailVerificationSentAt'])
       .where('u.email = :email', { email })
       .andWhere('u.isActive = true')
       .andWhere('u.deletedAt IS NULL')
@@ -559,12 +565,20 @@ export class AuthService {
       return { success: true, alreadyVerified: true };
     }
 
-    if (user.emailVerificationExpires && user.emailVerificationCode) {
-      const lastSentAt = new Date(user.emailVerificationExpires.getTime() - 30 * 60 * 1000);
-      const diffMs = Date.now() - lastSentAt.getTime();
-      if (diffMs < 2 * 60 * 1000) {
+    // BUG-114 (HAI-60): the cooldown only counts an email that was actually
+    // delivered. `emailVerificationSentAt` is null for a failed send or a row
+    // created before the migration → no cooldown.
+    if (user.emailVerificationSentAt) {
+      const elapsedMs = Date.now() - user.emailVerificationSentAt.getTime();
+      const cooldownMs = 2 * 60 * 1000;
+      if (elapsedMs < cooldownMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1000));
         throw new HttpException(
-          { message: 'Bitte warte 2 Minuten vor dem erneuten Senden.' },
+          {
+            message: `Bitte warte ${retryAfterSeconds} Sekunden vor dem erneuten Senden.`,
+            errorCode: 'RESEND_COOLDOWN',
+            retryAfterSeconds,
+          },
           HttpStatus.TOO_MANY_REQUESTS,
         );
       }
@@ -581,12 +595,27 @@ export class AuthService {
       },
     );
 
-    await this.sendVerificationEmail(user.email, user.firstName, verificationCode).catch((err) => {
+    try {
+      await this.sendVerificationEmail(user.email, user.firstName, verificationCode);
+    } catch (err) {
       this.logger.error(
         'Email verification resend failed',
         err instanceof Error ? err.message : undefined,
       );
-    });
+      // BUG-114 (HAI-60): a failed send is NOT a success — do not start the
+      // cooldown, and tell the app so it can offer another try at once.
+      throw new HttpException(
+        {
+          message:
+            'Die Bestätigungs-E-Mail konnte nicht gesendet werden. Bitte versuche es später erneut.',
+          errorCode: 'EMAIL_DELIVERY_FAILED',
+        },
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    // Only mark it sent once the provider accepted the email.
+    await this.userRepo.update({ id: user.id }, { emailVerificationSentAt: new Date() });
 
     const isDev =
       (process.env.NODE_ENV ?? 'development') !== 'production' &&

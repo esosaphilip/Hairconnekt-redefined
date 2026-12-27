@@ -261,7 +261,26 @@ export class AuthController {
   @Post('resend-verification')
   @Throttle({ ip: { limit: 10, ttl: hours(1) } })
   @HttpCode(HttpStatus.OK)
-  resendVerification(@Body() dto: ResendVerificationDto): Promise<{ success: boolean; alreadyVerified?: boolean; devVerificationCode?: string }> {
-    return this.authService.resendEmailVerification(dto.email);
+  async resendVerification(
+    @Body() dto: ResendVerificationDto,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<{ success: boolean; alreadyVerified?: boolean; devVerificationCode?: string }> {
+    try {
+      return await this.authService.resendEmailVerification(dto.email);
+    } catch (error) {
+      // BUG-114 (HAI-60): the app-level cooldown carries a `Retry-After` header
+      // so clients (and caches) know when a resend is allowed again. The abuse
+      // throttler 429 is thrown earlier, by the guard, and stays untouched.
+      if (error instanceof HttpException) {
+        const body = error.getResponse();
+        if (body && typeof body === 'object' && (body as { errorCode?: string }).errorCode === 'RESEND_COOLDOWN') {
+          const retryAfterSeconds = (body as { retryAfterSeconds?: number }).retryAfterSeconds;
+          if (typeof retryAfterSeconds === 'number' && retryAfterSeconds > 0) {
+            res.setHeader('Retry-After', String(retryAfterSeconds));
+          }
+        }
+      }
+      throw error;
+    }
   }
 }

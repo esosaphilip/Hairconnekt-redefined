@@ -298,7 +298,7 @@ describe('T14: Mobile Business Logic & API Client Contracts', () => {
       const content = fs.readFileSync(screenPath, 'utf8');
 
       // Assert that provider-verify-email initializes countdown conditionally based on isCodeJustSent
-      expect(content).toContain('isCodeJustSent ? 120 : 0');
+      expect(content).toContain('isCodeJustSent ? RESEND_COOLDOWN_SECONDS : 0');
     });
   });
 

@@ -22,6 +22,12 @@ import { mapHttpError } from '../../utils/error-messages';
 import { tokenStorage } from '../../utils/token-storage';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { ApiError, apiJson } from '@/services/apiClient';
+import {
+  formatCooldownClock,
+  initialVerifyBanner,
+  resolveVerifyResendError,
+  type VerifyEmailBanner,
+} from '../../utils/verifyEmail';
 import type { User } from '@/types/user';
 
 type CurrentUserResponse = Pick<
@@ -44,16 +50,29 @@ export default function VerifyEmailScreen() {
 
   const [otp, setOtp] = useState<string[]>(Array(6).fill(''));
   const [isLoading, setIsLoading] = useState(false);
+  const [resendCountdown, setResendCountdown] = useState(0);
+  // A1: exactly one banner at a time (red error XOR yellow delivery).
+  const [banner, setBanner] = useState<VerifyEmailBanner>(
+    initialVerifyBanner(deliveryFailed === '1'),
+  );
   const [errorStatus, setErrorStatus] = useState<number | undefined>();
   const [errorMessage, setErrorMessage] = useState<string>('');
-  const [errorVisible, setErrorVisible] = useState(false);
 
   const otpRefs = useRef<Array<TextInput | null>>([]);
+
+  const isCounting = resendCountdown > 0;
+  useEffect(() => {
+    if (!isCounting) return;
+    const timer = setInterval(() => {
+      setResendCountdown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isCounting]);
 
   const showError = (message: string, status?: number) => {
     setErrorMessage(message);
     setErrorStatus(status);
-    setErrorVisible(true);
+    setBanner('error');
   };
 
   const resetOtpAndFocusFirst = () => {
@@ -136,7 +155,8 @@ export default function VerifyEmailScreen() {
 
     try {
       setIsLoading(true);
-      setErrorVisible(false);
+      // Clear only the red banner; a param-driven yellow delivery banner stays.
+      setBanner((prev) => (prev === 'error' ? 'none' : prev));
 
       const verifyResponse = await apiJson<{
         accessToken: string;
@@ -222,25 +242,41 @@ export default function VerifyEmailScreen() {
   };
 
   const handleResend = async () => {
+    if (resendCountdown > 0) return;
     resetOtpAndFocusFirst();
     try {
       setIsLoading(true);
-      setErrorVisible(false);
+      setBanner((prev) => (prev === 'error' ? 'none' : prev));
 
       await apiJson<unknown>('/auth/resend-verification', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: emailString }),
       });
+      // A code really went out — clear any banner and start the cooldown.
+      setBanner('none');
+      setResendCountdown(120);
     } catch (error) {
       const status = error instanceof ApiError ? error.status : undefined;
-      if (status === 429) {
-        showError(t('verifyEmailTooManyRequests'), status);
-      } else if (status === 410) {
-        showError(t('verifyEmailExpiredCode'), status);
+      const body = error instanceof ApiError ? error.body : undefined;
+      const outcome = resolveVerifyResendError(status, body);
+
+      if (outcome.countdownSeconds > 0) {
+        setResendCountdown(outcome.countdownSeconds);
+      }
+      if (outcome.banner === 'error') {
+        if (outcome.errorMessageKey) {
+          showError(t(outcome.errorMessageKey), outcome.errorStatus);
+        } else {
+          if (error instanceof Error) Sentry.captureException(error);
+          showError(
+            mapHttpError(status, error instanceof Error ? error.message : undefined, lang),
+            outcome.errorStatus,
+          );
+        }
       } else {
-        if (error instanceof Error) Sentry.captureException(error);
-        showError(mapHttpError(status, error instanceof Error ? error.message : undefined, lang), status);
+        // A3/A2: delivery-failed → yellow banner, cooldown → no banner.
+        setBanner(outcome.banner);
       }
     } finally {
       setIsLoading(false);
@@ -252,16 +288,17 @@ export default function VerifyEmailScreen() {
   return (
     <SafeAreaView style={styles.safeArea}>
       <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-        <GermanErrorBanner visible={errorVisible} message={errorMessage} statusCode={errorStatus} />
+        <GermanErrorBanner
+          visible={banner === 'error'}
+          message={errorMessage}
+          statusCode={errorStatus}
+          onDismiss={() => setBanner('none')}
+        />
 
         <View style={styles.stepContainer}>
-          {deliveryFailed === '1' && (
+          {banner === 'delivery' && (
             <View style={styles.deliveryWarning}>
-              <Text style={styles.deliveryWarningText}>
-                {lang === 'de'
-                  ? 'Wir konnten die Bestätigungs-E-Mail nicht senden. Tippe auf "Code erneut senden", um es noch einmal zu versuchen.'
-                  : 'We couldn\'t send your verification email. Tap "Resend code" to try again.'}
-              </Text>
+              <Text style={styles.deliveryWarningText}>{t('verifyEmailDeliveryFailed')}</Text>
             </View>
           )}
           <Text style={styles.heading}>{t('verifyEmailTitle')}</Text>
@@ -282,8 +319,16 @@ export default function VerifyEmailScreen() {
             ))}
           </View>
 
-          <TouchableOpacity style={styles.resendLink} onPress={handleResend} disabled={isLoading}>
-            <Text style={styles.resendText}>{t('verifyEmailResend')}</Text>
+          <TouchableOpacity
+            style={styles.resendLink}
+            onPress={handleResend}
+            disabled={isLoading || resendCountdown > 0}
+          >
+            <Text style={[styles.resendText, resendCountdown > 0 && styles.resendTextDisabled]}>
+              {resendCountdown > 0
+                ? t('verifyEmailResendCooldown').replace('{time}', formatCooldownClock(resendCountdown))
+                : t('verifyEmailResend')}
+            </Text>
           </TouchableOpacity>
 
           <PrimaryButton label={t('confirm')} onPress={handleVerify} loading={isLoading} />
@@ -318,4 +363,5 @@ const styles = StyleSheet.create({
   otpInput: { width: layout.inputHeight, height: layout.buttonHeight - spacing.unit, backgroundColor: colors.surface, borderRadius: borderRadius.sm, borderWidth: spacing.unit, borderColor: 'transparent', textAlign: 'center', fontSize: fontSizes.lg, fontFamily: fonts.bodyMedium, color: colors.textPrimary },
   resendLink: { alignSelf: 'center', marginBottom: spacing.xl },
   resendText: { fontFamily: fonts.bodyMedium, fontSize: fontSizes.sm, color: colors.teal, textDecorationLine: 'underline' },
+  resendTextDisabled: { color: colors.textTertiary, textDecorationLine: 'none' },
 });

@@ -21,6 +21,13 @@ import { mapHttpError } from '../../utils/error-messages';
 import { tokenStorage } from '../../utils/token-storage';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { ApiError, apiJson } from '@/services/apiClient';
+import {
+  formatCooldownClock,
+  initialVerifyBanner,
+  resolveVerifyResendError,
+  RESEND_COOLDOWN_SECONDS,
+  type VerifyEmailBanner,
+} from '../../utils/verifyEmail';
 import type { User } from '@/types/user';
 
 type CurrentUserResponse = Pick<
@@ -50,10 +57,20 @@ export default function VerifyEmailScreen() {
   const [otp, setOtp] = useState<string[]>(Array(6).fill(''));
   const [isLoading, setIsLoading] = useState(false);
   const [isResending, setIsResending] = useState(false);
-  const [resendCountdown, setResendCountdown] = useState(isCodeJustSent ? 120 : 0);
+  const [resendCountdown, setResendCountdown] = useState(isCodeJustSent ? RESEND_COOLDOWN_SECONDS : 0);
+  // A1: exactly one banner at a time. `banner` replaces the old
+  // red-error + yellow-delivery pair, which could show simultaneously.
+  const [banner, setBanner] = useState<VerifyEmailBanner>(
+    initialVerifyBanner(deliveryFailed === '1'),
+  );
   const [errorMessage, setErrorMessage] = useState('');
-  const [errorVisible, setErrorVisible] = useState(false);
   const [errorStatus, setErrorStatus] = useState<number | undefined>();
+
+  const showError = (message: string, status?: number) => {
+    setErrorMessage(message);
+    setErrorStatus(status);
+    setBanner('error');
+  };
 
   const otpRefs = useRef<Array<TextInput | null>>([]);
 
@@ -117,15 +134,14 @@ export default function VerifyEmailScreen() {
     Keyboard.dismiss();
     const code = otp.join('');
     if (code.length < 6) {
-      setErrorMessage(t('otpEnter6Digits'));
-      setErrorStatus(400);
-      setErrorVisible(true);
+      showError(t('otpEnter6Digits'), 400);
       return;
     }
 
     try {
       setIsLoading(true);
-      setErrorVisible(false);
+      // Clear only the red banner; a param-driven yellow delivery banner stays.
+      setBanner((prev) => (prev === 'error' ? 'none' : prev));
       setErrorStatus(undefined);
 
       const verifyResponse = await apiJson<{
@@ -180,7 +196,7 @@ export default function VerifyEmailScreen() {
         if (error instanceof Error) Sentry.captureException(error);
         setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
       }
-      setErrorVisible(true);
+      setBanner('error');
     } finally {
       setIsLoading(false);
     }
@@ -191,7 +207,7 @@ export default function VerifyEmailScreen() {
     if (resendCountdown > 0) return;
     try {
       setIsResending(true);
-      setErrorVisible(false);
+      setBanner((prev) => (prev === 'error' ? 'none' : prev));
       setErrorStatus(undefined);
       setOtp(Array(6).fill(''));
       otpRefs.current[0]?.focus();
@@ -201,20 +217,28 @@ export default function VerifyEmailScreen() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: emailString }),
       });
-      setResendCountdown(120);
+      // A code really went out — clear any banner and start the cooldown.
+      setBanner('none');
+      setResendCountdown(RESEND_COOLDOWN_SECONDS);
     } catch (error) {
       const status = error instanceof ApiError ? error.status : undefined;
-      setErrorStatus(status);
+      const body = error instanceof ApiError ? error.body : undefined;
+      const outcome = resolveVerifyResendError(status, body);
 
-      if (status === 429) {
-        setErrorMessage(t('verifyEmailTooManyRequests'));
-      } else if (status === 410) {
-        setErrorMessage(t('verifyEmailExpiredCode'));
-      } else {
-        if (error instanceof Error) Sentry.captureException(error);
-        setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
+      if (outcome.countdownSeconds > 0) {
+        setResendCountdown(outcome.countdownSeconds);
       }
-      setErrorVisible(true);
+      if (outcome.banner === 'error') {
+        if (outcome.errorMessageKey) {
+          setErrorMessage(t(outcome.errorMessageKey));
+        } else {
+          if (error instanceof Error) Sentry.captureException(error);
+          setErrorMessage(mapHttpError(status, error instanceof Error ? error.message : undefined, lang));
+        }
+        setErrorStatus(outcome.errorStatus);
+      }
+      // A3/A2: delivery-failed → yellow banner, cooldown → no banner.
+      setBanner(outcome.banner);
     } finally {
       setIsResending(false);
     }
@@ -241,19 +265,15 @@ export default function VerifyEmailScreen() {
           </View>
 
           <GermanErrorBanner
-            visible={errorVisible}
+            visible={banner === 'error'}
             message={errorMessage}
             statusCode={errorStatus}
-            onDismiss={() => setErrorVisible(false)}
+            onDismiss={() => setBanner('none')}
           />
 
-          {deliveryFailed === '1' && (
+          {banner === 'delivery' && (
             <View style={styles.deliveryWarning}>
-              <Text style={styles.deliveryWarningText}>
-                {lang === 'de'
-                  ? 'Wir konnten die Bestätigungs-E-Mail nicht senden. Tippe auf "Code erneut senden", um es noch einmal zu versuchen.'
-                  : 'We couldn\'t send your verification email. Tap "Resend code" to try again.'}
-              </Text>
+              <Text style={styles.deliveryWarningText}>{t('verifyEmailDeliveryFailed')}</Text>
             </View>
           )}
 
@@ -302,7 +322,7 @@ export default function VerifyEmailScreen() {
               ]}
             >
               {resendCountdown > 0
-                ? `${t('verifyEmailResend')} (${resendCountdown}s)`
+                ? t('verifyEmailResendCooldown').replace('{time}', formatCooldownClock(resendCountdown))
                 : t('verifyEmailResend')}
             </Text>
           </TouchableOpacity>
